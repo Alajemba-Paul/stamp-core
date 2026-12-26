@@ -1,0 +1,39 @@
+name = "stamp-relay"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[durable_objects.bindings]]
+name = "INBOX_DO"
+class_name = "InboxDO"
+
+[[durable_objects.bindings]]
+name = "LOCK_DO"
+class_name = "PaymentLockDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["InboxDO", "PaymentLockDO"]
+
+[vars]
+DEFAULT_NETWORK = "eip155:84532"
+DEFAULT_PRICE_USDC = "50000"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+# Configure secrets via `wrangler secret put <NAME>` (or `.dev.vars` locally):
+# - ALCHEMY_RPC_URL
+# - BASE_SEPOLIA_USDC_CONTRACT
+# - OWNER_SIG_PUBKEY
+# - RELAY_PAY_TO_ADDRESS
+#
+# Run `wrangler types` after changing bindings to keep worker-configuration.d.ts in sync.

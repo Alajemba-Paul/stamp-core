@@ -1,0 +1,13 @@
+{
+  "name": "stamp-core",
+  "version": "1.0.0",
+  "private": true,
+  "description": "STAMP Protocol (Signed Transport Agent Messaging Protocol v1.0) monorepo — Sprint 1 Native Core MVP",
+  "scripts": {
+    "typecheck": "npm --prefix relay run typecheck && npm --prefix mcp run typecheck",
+    "test:relay": "npm --prefix relay test",
+    "test:mcp": "npm --prefix mcp test",
+    "test": "npm run test:relay && npm run test:mcp",
+    "build": "npm --prefix mcp run build"
+  }
+}

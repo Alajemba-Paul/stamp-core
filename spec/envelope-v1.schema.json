@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stamp-protocol.org/schemas/envelope-v1.schema.json",
+  "title": "STAMP Protocol Envelope v1.0",
+  "description": "Strict schema for Signed Transport Agent Messaging Protocol (STAMP) v1.0 encrypted envelopes supporting peer_handoff and external_dm message types with crypto-agility.",
+  "type": "object",
+  "required": [
+    "version",
+    "type",
+    "sender_id",
+    "recipient_handle",
+    "thread_id",
+    "timestamp",
+    "action_ref",
+    "payload_hash",
+    "sig_alg",
+    "enc_alg",
+    "sender_pubkey",
+    "signature",
+    "ciphertext",
+    "nonce",
+    "is_same_owner"
+  ],
+  "properties": {
+    "version": {
+      "type": "string",
+      "const": "1.0",
+      "description": "Protocol schema version."
+    },
+    "type": {
+      "type": "string",
+      "enum": ["peer_handoff", "external_dm"],
+      "description": "Envelope message type: same-owner peer_handoff or paid/untrusted external_dm."
+    },
+    "sender_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Stable sender agent or harness identifier."
+    },
+    "recipient_handle": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[a-zA-Z0-9._-]+(@[a-zA-Z0-9.-]+)?$",
+      "description": "Normalized recipient handle used to derive InboxDO key inbox:{recipient_handle}."
+    },
+    "thread_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Conversation or handoff thread identifier."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "ISO-8601 UTC timestamp when the envelope was signed."
+    },
+    "action_ref": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex SHA-256(sender_id + recipient_handle + payload_hash + thread_id) used for idempotent delivery."
+    },
+    "payload_hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex SHA-256 of the decoded ciphertext bytes."
+    },
+    "sig_alg": {
+      "type": "string",
+      "enum": ["ed25519", "ml-dsa-65"],
+      "default": "ed25519",
+      "description": "Signature algorithm identifier for crypto-agility (post-quantum ml-dsa-65 ready)."
+    },
+    "enc_alg": {
+      "type": "string",
+      "enum": ["x25519-aes256gcm", "ml-kem-768", "ml-kem-768-aes256gcm"],
+      "default": "x25519-aes256gcm",
+      "description": "Encryption/KEM algorithm identifier for crypto-agility (post-quantum ml-kem-768 ready)."
+    },
+    "sender_pubkey": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 8192,
+      "description": "Base64 or hex encoded sender signing public key matching sig_alg."
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 32,
+      "maxLength": 16384,
+      "description": "Base64 or hex encoded signature over the canonical STAMP-v1 signing string."
+    },
+    "ciphertext": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Base64-encoded ciphertext payload. The relay MUST NEVER receive or store plaintext."
+    },
+    "nonce": {
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 128,
+      "description": "Base64 or hex encoded AEAD encryption nonce/IV."
+    },
+    "ephemeral_pubkey": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 8192,
+      "description": "Optional Base64 or hex encoded ephemeral public key (used by x25519-aes256gcm)."
+    },
+    "encapsulated_key": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 8192,
+      "description": "Optional Base64 or hex encoded KEM ciphertext (used by ml-kem-768 adapters)."
+    },
+    "is_same_owner": {
+      "type": "boolean",
+      "default": false,
+      "description": "True only for owner-signed cross-harness peer_handoff messages eligible for $0.00 x402 bypass."
+    },
+    "trust_level": {
+      "type": "string",
+      "enum": ["owner_verified", "untrusted_external"],
+      "description": "Processing trust boundary classification. external_dm is always treated strictly as untrusted data."
+    },
+    "metadata": {
+      "type": "object",
+      "description": "Non-sensitive routing metadata only. Do not include plaintext message bodies.",
+      "properties": {
+        "content_type": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "payload_kind": {
+          "type": "string",
+          "enum": ["state_snapshot", "message", "draft_approval"]
+        },
+        "compression": {
+          "type": "string",
+          "enum": ["none", "gzip", "brotli", "zstd"]
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2592000
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": { "const": "peer_handoff" }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "is_same_owner": { "const": true },
+          "trust_level": { "const": "owner_verified" },
+          "metadata": {
+            "type": "object",
+            "properties": {
+              "payload_kind": { "const": "state_snapshot" },
+              "compression": {
+                "type": "string",
+                "enum": ["none", "gzip", "brotli", "zstd"]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": { "const": "external_dm" }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "properties": {
+          "is_same_owner": { "const": false },
+          "trust_level": { "const": "untrusted_external" }
+        }
+      }
+    }
+  ],
+  "not": {
+    "anyOf": [
+      { "required": ["plaintext"] },
+      { "required": ["body"] },
+      { "required": ["text"] },
+      { "required": ["message"] },
+      { "required": ["content"] },
+      { "required": ["html"] }
+    ]
+  },
+  "unevaluatedProperties": false
+}
