@@ -1,0 +1,60 @@
+services:
+  stamp-relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stamp-relay
+    restart: unless-stopped
+    environment:
+      SERVICE_ROLE: relay
+      PORT: "8787"
+      DB_PATH: /app/data/relay.db
+      DEFAULT_NETWORK: ${DEFAULT_NETWORK:-eip155:84532}
+      DEFAULT_PRICE_USDC: ${DEFAULT_PRICE_USDC:-50000}
+      ALCHEMY_RPC_URL: ${ALCHEMY_RPC_URL:-}
+      BASE_SEPOLIA_USDC_CONTRACT: ${BASE_SEPOLIA_USDC_CONTRACT:-0x036CbD53842c5426634e7929541eC2318f3dCF7e}
+      OWNER_SIG_PUBKEY: ${OWNER_SIG_PUBKEY:-}
+      RELAY_PAY_TO_ADDRESS: ${RELAY_PAY_TO_ADDRESS:-}
+    ports:
+      - "${RELAY_PORT:-8787}:8787"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  stamp-email-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stamp-email-gateway
+    restart: unless-stopped
+    depends_on:
+      stamp-relay:
+        condition: service_healthy
+    environment:
+      SERVICE_ROLE: email-gateway
+      PORT: "8788"
+      DB_PATH: /app/data/email-gateway.db
+      RELAY_URL: http://stamp-relay:8787
+      PAY_DOMAIN: ${PAY_DOMAIN:-stamp.local}
+      QUARANTINE_TTL_HOURS: ${QUARANTINE_TTL_HOURS:-48}
+      DEFAULT_NETWORK: ${DEFAULT_NETWORK:-eip155:84532}
+      DEFAULT_PRICE_USDC: ${DEFAULT_PRICE_USDC:-50000}
+      ALCHEMY_RPC_URL: ${ALCHEMY_RPC_URL:-}
+      BASE_SEPOLIA_USDC_CONTRACT: ${BASE_SEPOLIA_USDC_CONTRACT:-0x036CbD53842c5426634e7929541eC2318f3dCF7e}
+      RELAY_PAY_TO_ADDRESS: ${RELAY_PAY_TO_ADDRESS:-}
+      ALLOWLIST_SENDERS: ${ALLOWLIST_SENDERS:-}
+      INBOUND_WEBHOOK_SECRET: ${INBOUND_WEBHOOK_SECRET:-}
+      PRIVY_APP_ID: ${PRIVY_APP_ID:-}
+    ports:
+      - "${EMAIL_GATEWAY_PORT:-8788}:8788"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8788/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

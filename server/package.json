@@ -1,0 +1,23 @@
+{
+  "name": "@stamp-protocol/server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Portable Node.js 22+ Hono + SQLite server for self-hosting STAMP Protocol v1.0 (relay and email-gateway) on Docker, Railway, Fly.io, or any VPS.",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node ./dist/server/src/index.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.2.0",
+    "hono": "^5.0.6",
+    "viem": "^2.58.15"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0"
+  }
+}

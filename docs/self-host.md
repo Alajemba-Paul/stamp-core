@@ -1,25 +1,18 @@
-# Self-Hosting STAMP Protocol (`stamp-core`) on Cloudflare (<5 Minutes)
+# Self-Hosting STAMP Protocol (`stamp-core`)
 
-Deploy both `stamp-relay` and `stamp-email-gateway` to your own Cloudflare account with SQLite Durable Objects and Email Routing.
+Run STAMP Protocol v1.0 anywhere—choose **Option A (Cloudflare Workers)** for zero-config edge free tier, or **Option B (Docker / Railway / Fly.io / VPS)** for zero vendor lock-in with portable Node.js 22 + SQLite.
 
-## Prerequisites
+---
+
+## Option A: Cloudflare Workers (Zero-Config, Free Tier)
+
+### Prerequisites
 - Node.js 22+
-- A Cloudflare account (with a domain on Cloudflare DNS if enabling Email Routing)
-- A Base Sepolia RPC URL (Alchemy or public `https://sepolia.base.org`)
-- Your EVM settlement address (`RELAY_PAY_TO_ADDRESS`)
+- Cloudflare account (with DNS zone if enabling Email Routing)
+- Base Sepolia RPC URL (`ALCHEMY_RPC_URL` or public `https://sepolia.base.org`)
+- EVM settlement address (`RELAY_PAY_TO_ADDRESS`)
 
----
-
-## 1. Clone & Authenticate Wrangler
-```bash
-git clone https://github.com/Alajemba-Paul/stamp-core.git
-cd stamp-core
-npx wrangler login
-```
-
----
-
-## 2. Generate Your Owner Ed25519 Keypair (Local Only)
+### 1. Generate Your Owner Ed25519 Keypair (Local Only)
 ```bash
 node -e '
 const { generateKeyPairSync } = require("node:crypto");
@@ -29,42 +22,26 @@ console.log("OWNER_SIG_PUBKEY (public):", spki.subarray(-32).toString("hex"));
 console.log("STAMP_OWNER_SIG_PRIVKEY_DER_B64 (keep local):", kp.privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"));
 '
 ```
-Keep the private key local. Only `OWNER_SIG_PUBKEY` goes to Cloudflare.
 
----
-
-## 3. Deploy `relay/` (`stamp-relay`)
+### 2. Deploy `relay/` (`stamp-relay`)
 ```bash
-cd relay
+git clone https://github.com/Alajemba-Paul/stamp-core.git
+cd stamp-core/relay
 npm ci
 npm run typecheck && npm test
+npx wrangler login
 
 npx wrangler secret put ALCHEMY_RPC_URL
 npx wrangler secret put OWNER_SIG_PUBKEY
 npx wrangler secret put RELAY_PAY_TO_ADDRESS
-
-# Optional: enables live on-chain transferWithAuthorization broadcasting
+# Optional: on-chain transferWithAuthorization broadcaster
 # npx wrangler secret put RELAY_FACILITATOR_PRIVATE_KEY
 
 npm run deploy
 ```
 
-Note your deployed URL (e.g. `https://stamp-relay.<subdomain>.workers.dev`).
-
----
-
-## 4. Configure & Deploy `email-gateway/` (`stamp-email-gateway`)
-Edit `email-gateway/wrangler.toml`:
-1. Set `PAY_DOMAIN = "yourdomain.com"` (generates `https://pay.yourdomain.com/pay/<envelope_id>`).
-2. Set `RELAY_URL` to your `stamp-relay` URL—or uncomment the **Service Binding** for zero-hop internal routing (recommended):
-   ```toml
-   [[services]]
-   binding = "RELAY_SERVICE"
-   service = "stamp-relay"
-   ```
-3. Optional: set `ALLOWLIST_SENDERS` (e.g. `"alice@example.com,@trusted.org"`) and/or `PRIVY_APP_ID` for embedded wallet checkout.
-
-Then deploy:
+### 3. Deploy `email-gateway/` (`stamp-email-gateway`)
+Update `PAY_DOMAIN` and `RELAY_URL` in `email-gateway/wrangler.toml` (or uncomment `[[services]]` for `RELAY_SERVICE` zero-hop routing):
 ```bash
 cd ../email-gateway
 npm ci
@@ -76,23 +53,51 @@ npx wrangler secret put RELAY_PAY_TO_ADDRESS
 npm run deploy
 ```
 
----
-
-## 5. Wire Custom Domain & Email Routing Catch-All
-In the **Cloudflare Dashboard**:
-1. **Custom Domain for Checkout:**
-   - **Workers & Pages → `stamp-email-gateway` → Settings → Domains & Routes → Add → Custom Domain**
-   - Add **`pay.<yourdomain.com>`**.
-2. **Email Routing Catch-All:**
-   - **`<yourdomain.com>` → Email → Email Routing → Routing rules**
-   - Enable Email Routing (accepts automatic MX/SPF DNS records).
-   - Under **Catch-all address**: Action = **`Send to a Worker`**, Destination = **`stamp-email-gateway`**, Status = **`Active`**.
+### 4. Wire Custom Domain & Email Routing Catch-All
+- **Workers & Pages → `stamp-email-gateway` → Settings → Domains & Routes → Custom Domain:** add `pay.<yourdomain.com>`.
+- **`<yourdomain.com>` → Email → Email Routing → Routing rules → Catch-all:** Action **`Send to a Worker`** → Destination **`stamp-email-gateway`** (`Active`).
 
 ---
 
-## 6. Smoke Test Both Live Workers
+## Option B: Docker / Railway / Fly.io / VPS (Zero Lock-In)
+
+Uses `server/` (**Hono + `@hono/node-server` + Node 22 built-in `node:sqlite`**) with a 5-minute background sweep replacing Durable Object Alarms, plus `POST /inbound/email` for Postmark, Mailgun, Resend, or normalized JSON webhooks.
+
+### 1. Configure `.env`
 ```bash
-curl -sS https://stamp-relay.<subdomain>.workers.dev/health
-curl -sS https://stamp-email-gateway.<subdomain>.workers.dev/health
+git clone https://github.com/Alajemba-Paul/stamp-core.git
+cd stamp-core
+cp .env.example .env
 ```
-Both should return HTTP `200` with `ok: true` and CORS headers (`access-control-allow-origin: *`).
+Fill in at minimum:
+- `OWNER_SIG_PUBKEY`
+- `RELAY_PAY_TO_ADDRESS`
+- `ALCHEMY_RPC_URL`
+- `PAY_DOMAIN`
+- `INBOUND_WEBHOOK_SECRET` (random secret for `POST /inbound/email` Bearer or HMAC-SHA256 verification)
+
+### 2. Start Both Services (One Command)
+```bash
+docker compose up -d --build
+```
+- `stamp-relay` listens on `:8787` (`./data/relay.db`)
+- `stamp-email-gateway` listens on `:8788` (`./data/email-gateway.db`)
+
+Verify both:
+```bash
+curl -sS http://127.0.0.1:8787/health
+curl -sS http://127.0.0.1:8788/health
+```
+
+### 3. Inbound Email Webhook (`POST /inbound/email`)
+Point Postmark, Mailgun, Resend, or your own SMTP forwarder to:
+`https://pay.<yourdomain.com>/inbound/email`
+
+Authenticate with **either**:
+- `Authorization: Bearer <INBOUND_WEBHOOK_SECRET>`
+- `X-Stamp-Signature: sha256=<HMAC_SHA256_HEX_OF_RAW_BODY>`
+
+### 4. Railway / Fly.io Notes
+- Deploy the repo root `Dockerfile` with a persistent volume mounted at `/app/data`.
+- Set `SERVICE_ROLE=all` to run both `relay` and `email-gateway` in a single container, or deploy two services with `SERVICE_ROLE=relay` and `SERVICE_ROLE=email-gateway` + `RELAY_URL`.
+- Graceful shutdown handles `SIGTERM` / `SIGINT` cleanly (clears sweep timer, drains HTTP server, closes SQLite).
