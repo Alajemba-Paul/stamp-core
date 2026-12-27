@@ -1,14 +1,27 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import { runInDurableObject } from "cloudflare:test";
+import { encodeAbiParameters, parseSignature, type Address, type Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import {
+  DEFAULT_BASE_SEPOLIA_USDC,
+  EIP3009_TYPES,
+  buildEip3009Domain,
+} from "../src/eip3009";
 import worker, {
   buildCanonicalAckSigningPayload,
   buildCanonicalEnvelopeSigningPayload,
   computeActionRef,
   type Env,
   type InboxDO,
+  type PaymentLockDO,
   type StampEnvelope,
 } from "../src/index";
+
+const TEST_PAYER_KEY: Hex =
+  "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+const TEST_PAYER_ACCOUNT = privateKeyToAccount(TEST_PAYER_KEY);
+const TEST_RELAY_PAY_TO: Address = "0x1111111111111111111111111111111111111111";
 
 const encoder = new TextEncoder();
 
@@ -116,44 +129,85 @@ async function makeSignedEnvelope(params: {
   return envelope;
 }
 
-function makePaymentSignatureHeader(params: {
-  from: string;
-  to: string;
+async function makePaymentSignatureHeader(params: {
+  from?: Address;
+  to?: Address;
   value?: string;
-  nonce: string;
+  nonce: Hex;
   network?: string;
-}): string {
+  useVrs?: boolean;
+  tamperSignature?: boolean;
+}): Promise<string> {
+  const network = params.network ?? "eip155:84532";
+  const from = params.from ?? TEST_PAYER_ACCOUNT.address;
+  const to = params.to ?? TEST_RELAY_PAY_TO;
+  const value = params.value ?? "50000";
   const nowSec = Math.floor(Date.now() / 1000);
+  const validAfter = BigInt(nowSec - 60);
+  const validBefore = BigInt(nowSec + 300);
+
+  const signingAccount = params.tamperSignature
+    ? privateKeyToAccount(
+        "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+      )
+    : TEST_PAYER_ACCOUNT;
+
+  const domain = buildEip3009Domain(network, DEFAULT_BASE_SEPOLIA_USDC);
+  const signature = await signingAccount.signTypedData({
+    domain,
+    types: EIP3009_TYPES,
+    primaryType: "TransferWithAuthorization",
+    message: {
+      from: TEST_PAYER_ACCOUNT.address,
+      to,
+      value: BigInt(value),
+      validAfter,
+      validBefore,
+      nonce: params.nonce,
+    },
+  });
+
+  const payload: Record<string, unknown> = {
+    authorization: {
+      from,
+      to,
+      value,
+      validAfter: validAfter.toString(),
+      validBefore: validBefore.toString(),
+      nonce: params.nonce,
+    },
+  };
+
+  if (params.useVrs) {
+    const parsed = parseSignature(signature);
+    payload.v = Number(parsed.v ?? (parsed.yParity === 1 ? 28 : 27));
+    payload.r = parsed.r;
+    payload.s = parsed.s;
+  } else {
+    payload.signature = signature;
+  }
+
   return encodeJsonB64({
     x402Version: 2,
     accepted: {
       scheme: "exact",
-      network: params.network ?? "eip155:84532",
-      amount: params.value ?? "50000",
-      payTo: params.to,
+      network,
+      amount: value,
+      payTo: to,
     },
-    payload: {
-      authorization: {
-        from: params.from,
-        to: params.to,
-        value: params.value ?? "50000",
-        validAfter: String(nowSec - 60),
-        validBefore: String(nowSec + 300),
-        nonce: params.nonce,
-      },
-      signature: "0x" + "ab".repeat(65),
-    },
+    payload,
   });
 }
 
-function withOwnerEnv(ownerPubkeyHex: string): Env {
+function withOwnerEnv(ownerPubkeyHex: string, extra?: Partial<Env>): Env {
   const typedEnv = env as unknown as Env;
   return {
     ...typedEnv,
     OWNER_SIG_PUBKEY: ownerPubkeyHex,
     DEFAULT_NETWORK: "eip155:84532",
     DEFAULT_PRICE_USDC: "50000",
-    RELAY_PAY_TO_ADDRESS: "0x1111111111111111111111111111111111111111",
+    RELAY_PAY_TO_ADDRESS: TEST_RELAY_PAY_TO,
+    ...extra,
   };
 }
 
@@ -285,10 +339,10 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
       isSameOwner: false,
     });
 
-    const paymentHeader = makePaymentSignatureHeader({
-      from: "0x2222222222222222222222222222222222222222",
-      to: "0x1111111111111111111111111111111111111111",
-      nonce: "0x" + "11".repeat(32),
+    const paymentHeader = await makePaymentSignatureHeader({
+      from: TEST_PAYER_ACCOUNT.address,
+      to: TEST_RELAY_PAY_TO,
+      nonce: ("0x" + "11".repeat(32)) as Hex,
     });
 
     const first = await worker.fetch(
@@ -354,8 +408,8 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
     const owner = await generateEd25519Keypair();
     const sender = await generateEd25519Keypair();
     const relayEnv = withOwnerEnv(owner.publicKeyHex);
-    const sharedNonce = "0x" + "aa".repeat(32);
-    const payer = "0x3333333333333333333333333333333333333333";
+    const sharedNonce = ("0x" + "aa".repeat(32)) as Hex;
+    const payer = TEST_PAYER_ACCOUNT.address;
 
     const envA = await makeSignedEnvelope({
       kp: sender,
@@ -374,9 +428,9 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
       isSameOwner: false,
     });
 
-    const paymentHeader = makePaymentSignatureHeader({
+    const paymentHeader = await makePaymentSignatureHeader({
       from: payer,
-      to: "0x1111111111111111111111111111111111111111",
+      to: TEST_RELAY_PAY_TO,
       nonce: sharedNonce,
     });
 
@@ -513,5 +567,187 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
     expect(json.supported_sig_algs).toContain("ml-dsa-65");
     expect(json.supported_enc_algs).toContain("x25519-aes256gcm");
     expect(json.supported_enc_algs).toContain("ml-kem-768");
+  });
+
+  it("rejects forged EIP-712 TransferWithAuthorization signature with HTTP 403 before acquiring PaymentLockDO", async () => {
+    const owner = await generateEd25519Keypair();
+    const sender = await generateEd25519Keypair();
+    const relayEnv = withOwnerEnv(owner.publicKeyHex);
+    const nonce = ("0x" + "cc".repeat(32)) as Hex;
+
+    const envelope = await makeSignedEnvelope({
+      kp: sender,
+      senderId: "agent-bad-eip712",
+      recipientHandle: "owner-bad-eip712",
+      threadId: "thr-bad-eip712",
+      ciphertextRaw: "opaque-bad-sig",
+      isSameOwner: false,
+    });
+
+    const badHeader = await makePaymentSignatureHeader({
+      nonce,
+      tamperSignature: true,
+    });
+
+    const resp = await worker.fetch(
+      new Request("https://stamp.local/v1/send", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "PAYMENT-SIGNATURE": badHeader,
+        },
+        body: JSON.stringify(envelope),
+      }),
+      relayEnv,
+      dummyCtx
+    );
+    expect(resp.status).toBe(403);
+    const body = (await resp.json()) as { error: string };
+    expect(body.error).toBe("invalid_eip3009_signature");
+
+    // Verify PaymentLockDO was never polluted by the invalid signature.
+    const lockKey = `lock:eip155:84532:${TEST_PAYER_ACCOUNT.address.toLowerCase()}:${nonce.toLowerCase()}`;
+    const lockStub = (env as unknown as Env).LOCK_DO.getByName(lockKey);
+    const existingLock = await runInDurableObject(
+      lockStub as unknown as DurableObjectStub<PaymentLockDO>,
+      (instance) => instance.getLock(lockKey)
+    );
+    expect(existingLock).toBeNull();
+  });
+
+  it("reverts PaymentLockDO and blocks InboxDO when on-chain authorizationState(from, nonce) is true", async () => {
+    const owner = await generateEd25519Keypair();
+    const sender = await generateEd25519Keypair();
+    const relayEnv = withOwnerEnv(owner.publicKeyHex, {
+      ALCHEMY_RPC_URL: "https://rpc.mock.local",
+    });
+    const nonce = ("0x" + "dd".repeat(32)) as Hex;
+    const handle = "owner-used-auth";
+
+    const envelope = await makeSignedEnvelope({
+      kp: sender,
+      senderId: "agent-used-auth",
+      recipientHandle: handle,
+      threadId: "thr-used-auth",
+      ciphertextRaw: "opaque-used-auth",
+      isSameOwner: false,
+    });
+
+    const header = await makePaymentSignatureHeader({ nonce });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const rpcBody = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
+      if (rpcBody.method === "eth_chainId") {
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x14a34" });
+      }
+      if (rpcBody.method === "eth_call") {
+        // authorizationState(from, nonce) -> true (already consumed on-chain)
+        const encodedTrue = encodeAbiParameters([{ type: "bool" }], [true]);
+        return Response.json({ jsonrpc: "2.0", id: 2, result: encodedTrue });
+      }
+      return Response.json({ jsonrpc: "2.0", id: 0, error: { message: "unexpected" } }, { status: 500 });
+    });
+
+    try {
+      const resp = await worker.fetch(
+        new Request("https://stamp.local/v1/send", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "PAYMENT-SIGNATURE": header,
+          },
+          body: JSON.stringify(envelope),
+        }),
+        relayEnv,
+        dummyCtx
+      );
+      expect(resp.status).toBe(402);
+      const body = (await resp.json()) as { error: string; message: string };
+      expect(body.error).toBe("payment_reverted");
+      expect(body.message).toContain("authorization_already_used");
+
+      // Lock MUST be transitioned to REVERTED.
+      const lockKey = `lock:eip155:84532:${TEST_PAYER_ACCOUNT.address.toLowerCase()}:${nonce.toLowerCase()}`;
+      const lockStub = (env as unknown as Env).LOCK_DO.getByName(lockKey);
+      const lockRow = await runInDurableObject(
+        lockStub as unknown as DurableObjectStub<PaymentLockDO>,
+        (instance) => instance.getLock(lockKey)
+      );
+      expect(lockRow?.status).toBe("REVERTED");
+
+      // Ciphertext MUST NOT be written into InboxDO.
+      const inboxStub = (env as unknown as Env).INBOX_DO.getByName(`inbox:${handle}`);
+      const inboxMessages = await runInDurableObject(
+        inboxStub as unknown as DurableObjectStub<InboxDO>,
+        (instance) => instance.listMessages(handle, 10)
+      );
+      expect(inboxMessages.length).toBe(0);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("verifies explicit (v, r, s) EIP-3009 signature + authorizationState(false) and confirms delivery", async () => {
+    const owner = await generateEd25519Keypair();
+    const sender = await generateEd25519Keypair();
+    const relayEnv = withOwnerEnv(owner.publicKeyHex, {
+      ALCHEMY_RPC_URL: "https://rpc.mock.local",
+    });
+    const nonce = ("0x" + "ee".repeat(32)) as Hex;
+    const handle = "owner-vrs-ok";
+
+    const envelope = await makeSignedEnvelope({
+      kp: sender,
+      senderId: "agent-vrs-ok",
+      recipientHandle: handle,
+      threadId: "thr-vrs-ok",
+      ciphertextRaw: "opaque-vrs-ok",
+      isSameOwner: false,
+    });
+
+    const header = await makePaymentSignatureHeader({ nonce, useVrs: true });
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const rpcBody = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
+      if (rpcBody.method === "eth_chainId") {
+        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x14a34" });
+      }
+      if (rpcBody.method === "eth_call") {
+        const encodedFalse = encodeAbiParameters([{ type: "bool" }], [false]);
+        return Response.json({ jsonrpc: "2.0", id: 2, result: encodedFalse });
+      }
+      return Response.json({ jsonrpc: "2.0", id: 0, error: { message: "unexpected" } }, { status: 500 });
+    });
+
+    try {
+      const resp = await worker.fetch(
+        new Request("https://stamp.local/v1/send", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "PAYMENT-SIGNATURE": header,
+          },
+          body: JSON.stringify(envelope),
+        }),
+        relayEnv,
+        dummyCtx
+      );
+      expect(resp.status).toBe(200);
+      const payResp = decodeJsonB64<{ success: boolean; mode: string }>(
+        resp.headers.get("PAYMENT-RESPONSE")!
+      );
+      expect(payResp.success).toBe(true);
+      expect(payResp.mode).toBe("eip3009_verified_rpc");
+
+      const lockKey = `lock:eip155:84532:${TEST_PAYER_ACCOUNT.address.toLowerCase()}:${nonce.toLowerCase()}`;
+      const lockStub = (env as unknown as Env).LOCK_DO.getByName(lockKey);
+      const lockRow = await runInDurableObject(
+        lockStub as unknown as DurableObjectStub<PaymentLockDO>,
+        (instance) => instance.getLock(lockKey)
+      );
+      expect(lockRow?.status).toBe("CONFIRMED");
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

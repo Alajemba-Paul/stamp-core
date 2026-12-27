@@ -1,4 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
+import type { Address, Hex } from "viem";
+import {
+  buildEip3009Domain,
+  checkAuthorizationStateOnChain,
+  getUsdcContractForNetwork,
+  parseEip3009Signature,
+  submitTransferWithAuthorizationOnChain,
+  verifyTransferWithAuthorizationSignature,
+  type ParsedEip3009Signature,
+} from "./eip3009";
 
 export interface Env {
   INBOX_DO: DurableObjectNamespace<InboxDO>;
@@ -9,6 +19,7 @@ export interface Env {
   BASE_SEPOLIA_USDC_CONTRACT?: string;
   OWNER_SIG_PUBKEY?: string;
   RELAY_PAY_TO_ADDRESS?: string;
+  RELAY_FACILITATOR_PRIVATE_KEY?: string;
 }
 
 export type SigAlg = "ed25519" | "ml-dsa-65";
@@ -77,6 +88,9 @@ export interface X402PaymentPayload {
       nonce?: string;
     };
     signature?: string;
+    v?: number | string;
+    r?: string;
+    s?: string;
   };
   // Also allow flat exact scheme fields directly for compact clients.
   from?: string;
@@ -86,17 +100,21 @@ export interface X402PaymentPayload {
   validBefore?: string | number;
   nonce?: string;
   signature?: string;
+  v?: number | string;
+  r?: string;
+  s?: string;
 }
 
 interface NormalizedExactPayment {
   network: string;
-  from: string;
-  to: string;
+  tokenContract: Address;
+  from: Address;
+  to: Address;
   value: string;
   validAfter: number;
   validBefore: number;
-  nonce: string;
-  signature?: string;
+  nonce: Hex;
+  sig: ParsedEip3009Signature;
 }
 
 interface PaymentLockRow {
@@ -229,7 +247,7 @@ interface SettlementOutcome {
   ok: boolean;
   definitiveRevert: boolean;
   txHash?: string;
-  mode: "stub_base_sepolia" | "alchemy_rpc";
+  mode: "stub_base_sepolia" | "eip3009_verified_rpc" | "eip3009_onchain_settled";
   error?: string;
 }
 
@@ -717,7 +735,16 @@ function parsePaymentSignatureHeader(
   const validAfterRaw = auth.validAfter;
   const validBeforeRaw = auth.validBefore;
   const nonce = auth.nonce;
-  const signature = decoded.payload?.signature ?? decoded.signature;
+
+  const sigParsed = parseEip3009Signature({
+    signature: decoded.payload?.signature ?? decoded.signature,
+    v: decoded.payload?.v ?? decoded.v,
+    r: decoded.payload?.r ?? decoded.r,
+    s: decoded.payload?.s ?? decoded.s,
+  });
+  if (!sigParsed.ok) {
+    return { ok: false, error: sigParsed.error };
+  }
 
   if (typeof from !== "string" || !EVM_ADDRESS_PATTERN.test(from)) {
     return { ok: false, error: "Invalid x402 'from' address." };
@@ -761,28 +788,35 @@ function parsePaymentSignatureHeader(
     return { ok: false, error: "x402 'to' address does not match relay payTo address." };
   }
 
+  const tokenContract = getUsdcContractForNetwork(
+    network,
+    network === "eip155:84532" ? env.BASE_SEPOLIA_USDC_CONTRACT : undefined
+  );
+
   return {
     ok: true,
     payment: {
       network,
-      from: from.toLowerCase(),
-      to: to.toLowerCase(),
+      tokenContract,
+      from: from.toLowerCase() as Address,
+      to: to.toLowerCase() as Address,
       value,
       validAfter,
       validBefore,
-      nonce: nonce.toLowerCase(),
-      signature: typeof signature === "string" ? signature : undefined,
+      nonce: nonce.toLowerCase() as Hex,
+      sig: sigParsed.sig,
     },
   };
 }
 
 /**
- * Cleanly stubbed Alchemy / x402 v2 settlement verification hook for Base Sepolia (eip155:84532).
- *
- * When ALCHEMY_RPC_URL is configured, verifies live chain connectivity via eth_chainId
- * and confirms the expected CAIP-2 chain ID before returning the settlement result.
- * Sprint 2 replaces the mock settlement receipt with full EIP-3009 transferWithAuthorization
- * verification and on-chain submission via facilitator / Alchemy RPC.
+ * Verifies EIP-3009 `transferWithAuthorization` against Base Sepolia (`eip155:84532`)
+ * or Base Mainnet (`eip155:8453`):
+ *   1. Confirms `eth_chainId` matches the CAIP-2 network via `ALCHEMY_RPC_URL`.
+ *   2. Checks on-chain `authorizationState(from, nonce) == false` before settling.
+ *   3. When `RELAY_FACILITATOR_PRIVATE_KEY` is configured, submits
+ *      `transferWithAuthorization(from, to, value, validAfter, validBefore, nonce, v, r, s)`
+ *      on-chain and returns the live tx hash. Otherwise returns a verified RPC receipt.
  */
 async function verifyAndSettleX402Payment(
   payment: NormalizedExactPayment,
@@ -808,7 +842,7 @@ async function verifyAndSettleX402Payment(
         return {
           ok: false,
           definitiveRevert: false,
-          mode: "alchemy_rpc",
+          mode: "eip3009_verified_rpc",
           error: `Alchemy RPC HTTP ${rpcResp.status}`,
         };
       }
@@ -821,7 +855,7 @@ async function verifyAndSettleX402Payment(
         return {
           ok: false,
           definitiveRevert: false,
-          mode: "alchemy_rpc",
+          mode: "eip3009_verified_rpc",
           error: rpcJson.error.message ?? "Alchemy RPC returned an error.",
         };
       }
@@ -829,34 +863,95 @@ async function verifyAndSettleX402Payment(
         return {
           ok: false,
           definitiveRevert: true,
-          mode: "alchemy_rpc",
+          mode: "eip3009_verified_rpc",
           error: `RPC chainId mismatch: expected ${expectedChainIdHex}, got ${rpcJson.result ?? "null"}.`,
         };
       }
 
-      const simulatedTxHash =
+      // On-chain EIP-3009 replay protection: authorizationState(from, nonce) must be false.
+      const authState = await checkAuthorizationStateOnChain(
+        env.ALCHEMY_RPC_URL,
+        payment.tokenContract,
+        payment.from,
+        payment.nonce
+      );
+      if (!authState.ok) {
+        return {
+          ok: false,
+          definitiveRevert: authState.definitiveRevert,
+          mode: "eip3009_verified_rpc",
+          error: authState.error,
+        };
+      }
+      if (authState.used) {
+        return {
+          ok: false,
+          definitiveRevert: true,
+          mode: "eip3009_verified_rpc",
+          error: "authorization_already_used: EIP-3009 authorizationState(from, nonce) is already true on-chain.",
+        };
+      }
+
+      // If a facilitator relayer key is configured, broadcast transferWithAuthorization on-chain.
+      if (
+        env.RELAY_FACILITATOR_PRIVATE_KEY &&
+        /^0x[0-9a-fA-F]{64}$/.test(env.RELAY_FACILITATOR_PRIVATE_KEY.trim())
+      ) {
+        const txResult = await submitTransferWithAuthorizationOnChain({
+          rpcUrl: env.ALCHEMY_RPC_URL,
+          network: payment.network,
+          tokenContract: payment.tokenContract,
+          facilitatorPrivateKey: env.RELAY_FACILITATOR_PRIVATE_KEY.trim() as Hex,
+          auth: {
+            from: payment.from,
+            to: payment.to,
+            value: BigInt(payment.value),
+            validAfter: BigInt(payment.validAfter),
+            validBefore: BigInt(payment.validBefore),
+            nonce: payment.nonce,
+          },
+          sig: payment.sig,
+        });
+        if (!txResult.ok) {
+          return {
+            ok: false,
+            definitiveRevert: txResult.definitiveRevert,
+            mode: "eip3009_onchain_settled",
+            error: txResult.error,
+          };
+        }
+        return {
+          ok: true,
+          definitiveRevert: false,
+          txHash: txResult.txHash,
+          mode: "eip3009_onchain_settled",
+        };
+      }
+
+      // EIP-712 signature + chainId + on-chain authorizationState(false) all verified.
+      const receiptHash =
         "0x" +
         (await sha256Hex(
-          `alchemy:${payment.network}:${payment.from}:${payment.nonce}:${actionRef}`
+          `eip3009:${payment.network}:${payment.tokenContract}:${payment.from}:${payment.nonce}:${actionRef}`
         ));
       return {
         ok: true,
         definitiveRevert: false,
-        txHash: simulatedTxHash,
-        mode: "alchemy_rpc",
+        txHash: receiptHash,
+        mode: "eip3009_verified_rpc",
       };
     } catch (err) {
       // Network ambiguity: keep PaymentLockDO in PENDING so nonce cannot be double-spent.
       return {
         ok: false,
         definitiveRevert: false,
-        mode: "alchemy_rpc",
+        mode: "eip3009_verified_rpc",
         error: `Alchemy RPC unreachable: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
   }
 
-  // Local / testnet stub when ALCHEMY_RPC_URL is not yet configured.
+  // Local stub when ALCHEMY_RPC_URL is not configured (EIP-712 signature is still verified).
   const stubTxHash =
     "0x" +
     (await sha256Hex(
@@ -1400,6 +1495,38 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
   }
 
   const payment = parsedPayment.payment;
+
+  // Verify EIP-712 typed-data signature for TransferWithAuthorization before acquiring lock.
+  const eip3009Domain = buildEip3009Domain(payment.network, payment.tokenContract);
+  const validEip712 = await verifyTransferWithAuthorizationSignature(
+    {
+      from: payment.from,
+      to: payment.to,
+      value: BigInt(payment.value),
+      validAfter: BigInt(payment.validAfter),
+      validBefore: BigInt(payment.validBefore),
+      nonce: payment.nonce,
+    },
+    payment.sig.signature,
+    eip3009Domain
+  );
+  if (!validEip712) {
+    return jsonResponse(
+      {
+        error: "invalid_eip3009_signature",
+        message: "EIP-712 TransferWithAuthorization signature does not recover payment.from.",
+      },
+      403,
+      {
+        "PAYMENT-RESPONSE": encodeJsonBase64({
+          x402Version: 2,
+          success: false,
+          errorReason: "INVALID_EIP3009_SIGNATURE",
+          network: payment.network,
+        }),
+      }
+    );
+  }
 
   // Invariant 1: Atomic payment lock strictly inside PaymentLockDO keyed by
   // lock:{network}:{payment_from}:{nonce}.

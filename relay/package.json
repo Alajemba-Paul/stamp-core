@@ -17,5 +17,8 @@
     "typescript": "^5.9.3",
     "vitest": "^4.1.0",
     "wrangler": "^4.177.0"
+  },
+  "dependencies": {
+    "viem": "^2.58.15"
   }
 }
