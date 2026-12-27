@@ -1,0 +1,29 @@
+name = "stamp-email-gateway"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Intentionally isolated from InboxDO: unpaid inbound SMTP emails NEVER touch InboxDO.
+[[durable_objects.bindings]]
+name = "QUARANTINE_DO"
+class_name = "QuarantineDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["QuarantineDO"]
+
+[vars]
+QUARANTINE_TTL_HOURS = "48"
+DEFAULT_NETWORK = "eip155:84532"
+DEFAULT_PRICE_USDC = "50000"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
