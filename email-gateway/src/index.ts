@@ -7,6 +7,7 @@ import {
   checkAuthorizationStateOnChain,
   getUsdcContractForNetwork,
   parseEip3009Signature,
+  submitTransferWithAuthorizationOnChain,
   verifyTransferWithAuthorizationSignature,
 } from "../../relay/src/eip3009";
 import { renderCheckoutHtml } from "./checkout";
@@ -15,22 +16,29 @@ export interface Env {
   QUARANTINE_DO: DurableObjectNamespace<QuarantineDO>;
   RELAY_SERVICE?: Fetcher;
   RELAY_URL?: string;
+  RELAY_GATEWAY_TOKEN?: string;
   QUARANTINE_TTL_HOURS?: string;
   DEFAULT_NETWORK?: string;
   DEFAULT_PRICE_USDC?: string;
   PAY_DOMAIN?: string;
+  ALLOW_LOCAL_PAY_DOMAIN?: string;
   ALCHEMY_RPC_URL?: string;
   BASE_SEPOLIA_USDC_CONTRACT?: string;
   RELAY_PAY_TO_ADDRESS?: string;
+  RELAY_FACILITATOR_PRIVATE_KEY?: string;
   ALLOWLIST_SENDERS?: string;
   ALLOWLIST_JSON?: string;
   GATEWAY_SIG_PUBKEY?: string;
   PRIVY_APP_ID?: string;
+  AUTHSERV_ID?: string;
+  OPERATOR_API_TOKEN?: string;
+  CORS_ORIGINS?: string;
 }
 
 export interface EmailAuthResults {
   dkim_pass: boolean;
   dmarc_pass: boolean;
+  authserv_id_matched: boolean;
   raw_headers: string[];
 }
 
@@ -42,36 +50,9 @@ export interface QuarantineAttachmentSummary {
   content_base64: string;
 }
 
-export interface SynthesizedStampEnvelope {
-  version: "1.0";
-  type: "external_dm";
-  sender_id: string;
-  recipient_handle: string;
-  thread_id: string;
-  in_reply_to: string | null;
-  references_first: string | null;
-  message_id: string | null;
-  timestamp: string;
-  action_ref: string;
-  payload_hash: string;
-  sig_alg: "ed25519";
-  enc_alg: "x25519-aes256gcm";
-  sender_pubkey: string;
-  signature: string;
-  ciphertext: string;
-  nonce: string;
-  is_same_owner: false;
-  trust_level: "untrusted_external";
-  metadata: {
-    content_type: string;
-    payload_kind: "message";
-    compression: "none";
-    size_bytes: number;
-  };
-}
-
 export interface QuarantineEntryInput {
   envelope_id: string;
+  quarantine_token_hash: string;
   mail_from: string;
   rcpt_to: string;
   message_id: string | null;
@@ -95,6 +76,7 @@ export type QuarantineStatus = "UNPAID_QUARANTINED" | "SETTLED";
 
 export interface QuarantineRecord {
   envelope_id: string;
+  quarantine_token_hash?: string | null;
   mail_from: string;
   rcpt_to: string;
   message_id: string | null;
@@ -124,6 +106,7 @@ export interface QuarantineRecord {
 interface QuarantineEntryRow {
   [key: string]: SqlStorageValue;
   envelope_id: string;
+  quarantine_token_hash: string | null;
   mail_from: string;
   rcpt_to: string;
   message_id: string | null;
@@ -160,13 +143,17 @@ interface QuarantineAttachmentRow {
 
 const DEFAULT_TTL_HOURS = 48;
 const DEFAULT_RELAY_URL = "https://stamp-relay.paulthepundit.workers.dev";
-const DEFAULT_PAY_DOMAIN = "stamp.local";
+const DEFAULT_AUTHSERV_ID = "mx.cloudflare.net";
 const MAX_RAW_EMAIL_BYTES = 10 * 1024 * 1024; // 10 MiB safety cap
+const MAX_SETTLE_BODY_BYTES = 16 * 1024; // 16 KiB safety cap
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const SUPPORTED_NETWORKS = new Set(["eip155:84532", "eip155:8453"]);
 const EVM_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_HEX_PATTERN = /^0x[0-9a-fA-F]{64}$/;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
 const UINT_STRING_PATTERN = /^[0-9]+$/;
+const SUPPORTED_SIG_ALGS = new Set(["ed25519", "ml-dsa-65"]);
+const SUPPORTED_ENC_ALGS = new Set(["x25519-aes256gcm", "ml-kem-768", "ml-kem-768-aes256gcm"]);
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -287,35 +274,125 @@ function normalizeHandleFromEmail(address: string): string {
     .replace(/[^a-z0-9._@-]/g, "_");
 }
 
+function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function isValidNonZeroPayee(address: string | undefined): address is Address {
+  if (!address) return false;
+  const trimmed = address.trim();
+  return EVM_ADDRESS_PATTERN.test(trimmed) && trimmed.toLowerCase() !== ZERO_ADDRESS;
+}
+
+function isValidFacilitatorKey(key: string | undefined): key is Hex {
+  if (!key) return false;
+  return /^0x[0-9a-fA-F]{64}$/.test(key.trim());
+}
+
 /**
- * Parses `Authentication-Results` headers strictly for `dkim=pass` and `dmarc=pass`.
- * Never inspects or trusts `X-STAMP-*` headers.
+ * Parses a SINGLE platform-supplied `Authentication-Results` header (e.g.
+ * `message.headers.get("authentication-results")`).
+ *
+ * Security invariant (F-05 / P2.1):
+ * - NEVER merge `Authentication-Results` headers parsed from raw MIME bodies.
+ * - Require the header to begin with the configured `authservId` (default
+ *   `mx.cloudflare.net`), followed by `;` or whitespace.
+ * - Parse semicolon-separated result clauses after the authserv-id and require
+ *   both `dkim=pass` and `dmarc=pass` with no conflicting fail/softfail/none.
  */
-export function parseAuthenticationResults(
-  headers: Array<{ key: string; value: string }>
+export function parseAuthenticationResultsTrusted(
+  platformHeader: string | null,
+  authservId = DEFAULT_AUTHSERV_ID
 ): EmailAuthResults {
-  const rawHeaders = headers
-    .filter((h) => h.key.toLowerCase() === "authentication-results")
-    .map((h) => h.value.trim())
-    .filter((v) => v.length > 0);
+  const trimmed = platformHeader?.trim() ?? "";
+  const expectedAuthserv = authservId.trim().toLowerCase();
+
+  if (!trimmed || !expectedAuthserv) {
+    return {
+      dkim_pass: false,
+      dmarc_pass: false,
+      authserv_id_matched: false,
+      raw_headers: [],
+    };
+  }
+
+  const lower = trimmed.toLowerCase();
+  const startsWithId =
+    lower.startsWith(expectedAuthserv) &&
+    (lower.length === expectedAuthserv.length ||
+      lower[expectedAuthserv.length] === ";" ||
+      /\s/.test(lower[expectedAuthserv.length]));
+
+  if (!startsWithId) {
+    return {
+      dkim_pass: false,
+      dmarc_pass: false,
+      authserv_id_matched: false,
+      raw_headers: [trimmed],
+    };
+  }
+
+  // Strip authserv-id prefix and optional version/comment before the first ';'.
+  const semiIdx = trimmed.indexOf(";");
+  if (semiIdx === -1) {
+    return {
+      dkim_pass: false,
+      dmarc_pass: false,
+      authserv_id_matched: true,
+      raw_headers: [trimmed],
+    };
+  }
+
+  const clauses = trimmed
+    .slice(semiIdx + 1)
+    .split(";")
+    .map((c) => c.trim().toLowerCase())
+    .filter((c) => c.length > 0);
 
   let dkimPass = false;
+  let dkimFailed = false;
   let dmarcPass = false;
+  let dmarcFailed = false;
 
-  for (const headerVal of rawHeaders) {
-    if (/\bdkim\s*=\s*pass\b/i.test(headerVal)) {
-      dkimPass = true;
+  for (const clause of clauses) {
+    const dkimMatch = clause.match(/^dkim\s*=\s*([a-z]+)/);
+    if (dkimMatch) {
+      if (dkimMatch[1] === "pass") dkimPass = true;
+      else dkimFailed = true;
     }
-    if (/\bdmarc\s*=\s*pass\b/i.test(headerVal)) {
-      dmarcPass = true;
+    const dmarcMatch = clause.match(/^dmarc\s*=\s*([a-z]+)/);
+    if (dmarcMatch) {
+      if (dmarcMatch[1] === "pass") dmarcPass = true;
+      else dmarcFailed = true;
     }
   }
 
   return {
-    dkim_pass: dkimPass,
-    dmarc_pass: dmarcPass,
-    raw_headers: rawHeaders,
+    dkim_pass: dkimPass && !dkimFailed,
+    dmarc_pass: dmarcPass && !dmarcFailed,
+    authserv_id_matched: true,
+    raw_headers: [trimmed],
   };
+}
+
+/**
+ * Strict wrapper matching only trusted authserv-id headers.
+ */
+export function parseAuthenticationResults(
+  headers: Array<{ key: string; value: string }>,
+  authservId = DEFAULT_AUTHSERV_ID
+): EmailAuthResults {
+  const matching = headers.find(
+    (h) =>
+      h.key.toLowerCase() === "authentication-results" &&
+      h.value.trim().toLowerCase().startsWith(authservId.trim().toLowerCase())
+  );
+  return parseAuthenticationResultsTrusted(matching?.value ?? null, authservId);
 }
 
 /**
@@ -409,87 +486,81 @@ export async function deriveEmailThreadIds(params: {
 }
 
 /**
- * Extracts an optional `application/stamp-envelope+json` MIME part if attached/embedded.
+ * Extracts and strictly validates an optional `application/stamp-envelope+json` MIME part.
+ *
+ * Security invariants (F-10 / F-11 / P2.3):
+ * - Rejects dummy zero signatures/pubkeys.
+ * - Requires `sender_id` to equal `smtp:{mailFrom.toLowerCase()}`.
+ * - Requires `recipient_handle` to match normalized `rcptTo` (or its local-part).
+ * - Requires `type === "external_dm"` and `is_same_owner === false`.
+ * - Rejects malformed schema fields; never falls back to treating plaintext email as ciphertext.
  */
-function extractEmbeddedStampEnvelope(
-  attachments: Attachment[]
+function extractAndValidateEmbeddedStampEnvelope(
+  attachments: Attachment[],
+  mailFrom: string,
+  rcptTo: string
 ): Record<string, unknown> | null {
+  const expectedSender = `smtp:${mailFrom.trim().toLowerCase()}`;
+  const expectedFullRcpt = normalizeHandleFromEmail(rcptTo);
+  const expectedLocalPart = normalizeHandleFromEmail(rcptTo.split("@")[0] ?? rcptTo);
+
   for (const att of attachments) {
-    if (att.mimeType.toLowerCase().includes("application/stamp-envelope+json")) {
-      try {
-        const bytes = attachmentToBytes(att.content);
-        const parsed = JSON.parse(TEXT_DECODER.decode(bytes)) as unknown;
-        if (isRecord(parsed)) {
-          return parsed;
-        }
-      } catch {
+    if (!att.mimeType.toLowerCase().includes("application/stamp-envelope+json")) {
+      continue;
+    }
+    try {
+      const bytes = attachmentToBytes(att.content);
+      const parsed = JSON.parse(TEXT_DECODER.decode(bytes)) as unknown;
+      if (!isRecord(parsed)) return null;
+
+      if (parsed.version !== "1.0" || parsed.type !== "external_dm") return null;
+      if (parsed.is_same_owner !== false) return null;
+      if (typeof parsed.sender_id !== "string" || parsed.sender_id.trim().toLowerCase() !== expectedSender) {
         return null;
       }
+      if (typeof parsed.recipient_handle !== "string") return null;
+      const handleLower = parsed.recipient_handle.trim().toLowerCase();
+      if (handleLower !== expectedFullRcpt && handleLower !== expectedLocalPart) {
+        return null;
+      }
+      if (typeof parsed.action_ref !== "string" || !SHA256_HEX_PATTERN.test(parsed.action_ref)) {
+        return null;
+      }
+      if (typeof parsed.payload_hash !== "string" || !SHA256_HEX_PATTERN.test(parsed.payload_hash)) {
+        return null;
+      }
+      if (typeof parsed.sig_alg !== "string" || !SUPPORTED_SIG_ALGS.has(parsed.sig_alg)) {
+        return null;
+      }
+      if (typeof parsed.enc_alg !== "string" || !SUPPORTED_ENC_ALGS.has(parsed.enc_alg)) {
+        return null;
+      }
+      if (
+        typeof parsed.sender_pubkey !== "string" ||
+        parsed.sender_pubkey.length < 32 ||
+        /^0+$/.test(parsed.sender_pubkey)
+      ) {
+        return null;
+      }
+      if (
+        typeof parsed.signature !== "string" ||
+        parsed.signature.length < 64 ||
+        /^0+$/.test(parsed.signature)
+      ) {
+        return null;
+      }
+      if (typeof parsed.ciphertext !== "string" || parsed.ciphertext.length === 0) {
+        return null;
+      }
+      if (typeof parsed.nonce !== "string" || parsed.nonce.length < 12) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
     }
   }
   return null;
-}
-
-/**
- * Synthesizes a minimal STAMP v1.0 envelope from parsed SMTP content when no
- * `application/stamp-envelope+json` part is provided.
- */
-export async function synthesizeStampEnvelope(params: {
-  mailFrom: string;
-  rcptTo: string;
-  messageId: string | null;
-  inReplyTo: string | null;
-  referencesFirst: string | null;
-  threadId: string;
-  subject: string | null;
-  textBody: string | null;
-  htmlBody: string | null;
-  env: Env;
-}): Promise<SynthesizedStampEnvelope> {
-  const recipientHandle = normalizeHandleFromEmail(params.rcptTo);
-  const senderId = `smtp:${params.mailFrom.trim().toLowerCase()}`;
-  const normalizedPayload = JSON.stringify({
-    subject: params.subject ?? "",
-    text: params.textBody ?? "",
-    html: params.htmlBody ?? "",
-    message_id: params.messageId,
-    in_reply_to: params.inReplyTo,
-    references_first: params.referencesFirst,
-  });
-  const payloadBytes = TEXT_ENCODER.encode(normalizedPayload);
-  const payloadHash = await sha256Hex(payloadBytes);
-  const actionRef = await sha256Hex(
-    `${senderId}${recipientHandle}${payloadHash}${params.threadId}`
-  );
-  const nonceBytes = crypto.getRandomValues(new Uint8Array(12));
-
-  return {
-    version: "1.0",
-    type: "external_dm",
-    sender_id: senderId,
-    recipient_handle: recipientHandle,
-    thread_id: params.threadId,
-    in_reply_to: params.inReplyTo,
-    references_first: params.referencesFirst,
-    message_id: params.messageId,
-    timestamp: new Date().toISOString(),
-    action_ref: actionRef,
-    payload_hash: payloadHash,
-    sig_alg: "ed25519",
-    enc_alg: "x25519-aes256gcm",
-    sender_pubkey: params.env.GATEWAY_SIG_PUBKEY || "00".repeat(32),
-    signature: "00".repeat(64),
-    ciphertext: bytesToBase64(payloadBytes),
-    nonce: bytesToBase64(nonceBytes),
-    is_same_owner: false,
-    trust_level: "untrusted_external",
-    metadata: {
-      content_type: "application/json",
-      payload_kind: "message",
-      compression: "none",
-      size_bytes: payloadBytes.byteLength,
-    },
-  };
 }
 
 function resolveTtlMs(env: Env): number {
@@ -498,33 +569,62 @@ function resolveTtlMs(env: Env): number {
   return Math.floor(safeHours * 60 * 60 * 1000);
 }
 
-function buildPayUrl(envelopeId: string, env: Env): string {
-  const domain = (env.PAY_DOMAIN || DEFAULT_PAY_DOMAIN).replace(/^https?:\/\//, "").replace(/\/$/, "");
-  return `https://pay.${domain}/pay/${envelopeId}`;
+function isValidPayDomain(env: Env): { ok: true; domain: string } | { ok: false; error: string } {
+  const raw = (env.PAY_DOMAIN ?? "").trim().replace(/^https?:\/\//, "").replace(/\/$/, "");
+  if (!raw) {
+    return { ok: false, error: "PAY_DOMAIN is not configured." };
+  }
+  const allowLocal = env.ALLOW_LOCAL_PAY_DOMAIN === "true";
+  const lower = raw.toLowerCase();
+  if (
+    !allowLocal &&
+    (lower === "stamp.local" ||
+      lower === "localhost" ||
+      lower.endsWith(".local") ||
+      lower.startsWith("localhost:") ||
+      !lower.includes("."))
+  ) {
+    return {
+      ok: false,
+      error: `PAY_DOMAIN '${raw}' is not a valid public hostname.`,
+    };
+  }
+  return { ok: true, domain: raw };
+}
+
+function buildPayUrl(envelopeId: string, env: Env): string | null {
+  const valid = isValidPayDomain(env);
+  if (!valid.ok) return null;
+  return `https://pay.${valid.domain}/pay/${envelopeId}`;
 }
 
 function buildPaymentRequiredChallenge(
   envelopeId: string,
   env: Env,
-  resourceUrl: string
+  resourceUrl: string,
+  requiredNonce: string
 ): {
   headerBase64: string;
   challenge: Record<string, unknown>;
-} {
+} | null {
+  if (!isValidNonZeroPayee(env.RELAY_PAY_TO_ADDRESS)) {
+    return null;
+  }
+
   const network = env.DEFAULT_NETWORK || "eip155:84532";
   const amount = env.DEFAULT_PRICE_USDC || "50000";
   const asset = getUsdcContractForNetwork(
     network,
     network === "eip155:84532" ? env.BASE_SEPOLIA_USDC_CONTRACT : undefined
   );
-  const payTo = env.RELAY_PAY_TO_ADDRESS || ZERO_ADDRESS;
+  const payTo = env.RELAY_PAY_TO_ADDRESS.trim();
 
   const challenge = {
     x402Version: 2,
     error: "PAYMENT_REQUIRED",
     resource: {
       url: resourceUrl,
-      description: `STAMP email-gateway release fee for envelope ${envelopeId}`,
+      description: `STAMP email-gateway release fee for envelope ${envelopeId.slice(0, 12)}`,
       mimeType: "application/json",
     },
     accepts: [
@@ -535,7 +635,7 @@ function buildPaymentRequiredChallenge(
         asset,
         payTo,
         maxTimeoutSeconds: 300,
-        extra: { name: "USDC", version: "2" },
+        extra: { name: "USDC", version: "2", requiredNonce },
       },
     ],
   };
@@ -549,6 +649,7 @@ function buildHoldAndChallengeReplyRaw(params: {
   originalSubject: string | null;
   originalMessageId: string | null;
   payUrl: string;
+  quarantineToken: string;
   priceUsdc: string;
   network: string;
 }): string {
@@ -575,6 +676,9 @@ function buildHoldAndChallengeReplyRaw(params: {
     `1-click checkout link (${amountDollars} USDC on ${params.network}):`,
     params.payUrl,
     ``,
+    `Private quarantine management token (keep secret; needed to view status or cancel):`,
+    params.quarantineToken,
+    ``,
     `If unpaid after 48 hours, your message is automatically purged.`,
   ].join("\r\n");
 
@@ -591,6 +695,9 @@ async function forwardToRelay(
   };
   if (paymentSignatureHeader) {
     headers["PAYMENT-SIGNATURE"] = paymentSignatureHeader;
+  }
+  if (env.RELAY_GATEWAY_TOKEN && env.RELAY_GATEWAY_TOKEN.trim().length > 0) {
+    headers["X-Stamp-Gateway-Auth"] = env.RELAY_GATEWAY_TOKEN.trim();
   }
 
   const init: RequestInit = {
@@ -619,6 +726,7 @@ export class QuarantineDO extends DurableObject<Env> {
       this.ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS quarantine_entries (
           envelope_id TEXT PRIMARY KEY,
+          quarantine_token_hash TEXT,
           mail_from TEXT NOT NULL,
           rcpt_to TEXT NOT NULL,
           message_id TEXT,
@@ -657,6 +765,14 @@ export class QuarantineDO extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS idx_quarantine_attachments_envelope
           ON quarantine_attachments (envelope_id);
       `);
+      // Migrate pre-hardening DO instances missing quarantine_token_hash.
+      try {
+        this.ctx.storage.sql.exec(
+          `ALTER TABLE quarantine_entries ADD COLUMN quarantine_token_hash TEXT`
+        );
+      } catch {
+        // Column already exists.
+      }
     });
   }
 
@@ -670,14 +786,15 @@ export class QuarantineDO extends DurableObject<Env> {
       const inserted = this.ctx.storage.sql
         .exec<{ envelope_id: string }>(
           `INSERT OR IGNORE INTO quarantine_entries (
-            envelope_id, mail_from, rcpt_to, message_id, in_reply_to, references_first,
+            envelope_id, quarantine_token_hash, mail_from, rcpt_to, message_id, in_reply_to, references_first,
             thread_id, subject, from_address, to_addresses_json, text_body, html_body,
             stamp_envelope_json, has_embedded_stamp_envelope, dkim_pass, dmarc_pass,
             auth_results_json, untrusted_stamp_hints_json, trust_level, payment_status,
             settlement_tx_hash, received_at, expires_at, settled_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'untrusted_external', 'UNPAID_QUARANTINED', NULL, ?, ?, NULL)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'untrusted_external', 'UNPAID_QUARANTINED', NULL, ?, ?, NULL)
           RETURNING envelope_id`,
           input.envelope_id,
+          input.quarantine_token_hash,
           input.mail_from,
           input.rcpt_to,
           input.message_id,
@@ -753,6 +870,7 @@ export class QuarantineDO extends DurableObject<Env> {
 
     return {
       envelope_id: row.envelope_id,
+      quarantine_token_hash: row.quarantine_token_hash ?? null,
       mail_from: row.mail_from,
       rcpt_to: row.rcpt_to,
       message_id: row.message_id,
@@ -795,7 +913,7 @@ export class QuarantineDO extends DurableObject<Env> {
   ): Promise<{ updated: boolean }> {
     const now = Date.now();
     const updated = this.ctx.storage.transactionSync(() => {
-      // Remove hot body/attachments after release to relay InboxDO.
+      // Remove hot body/attachments after release or settlement.
       this.ctx.storage.sql.exec(
         `DELETE FROM quarantine_attachments WHERE envelope_id = ?`,
         envelopeId
@@ -870,26 +988,141 @@ export class QuarantineDO extends DurableObject<Env> {
 // Route Handlers
 // ---------------------------------------------------------------------------
 
-const CORS_HEADERS: Record<string, string> = {
-  "access-control-allow-origin": "*",
+const BASE_CORS_HEADERS: Record<string, string> = {
   "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-  "access-control-allow-headers": "Content-Type, PAYMENT-SIGNATURE",
-  "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+  "access-control-allow-headers":
+    "Content-Type, PAYMENT-SIGNATURE, Authorization, X-Quarantine-Token",
+  "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Retry-After",
 };
+
+function parseAllowedOrigins(env: Env): Set<string> {
+  const raw = env.CORS_ORIGINS ?? "";
+  const set = new Set<string>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.length > 0 && trimmed !== "*") {
+      set.add(trimmed);
+    }
+  }
+  return set;
+}
+
+function buildCorsHeaders(
+  request: Request,
+  env: Env
+): { headers: Record<string, string>; originAllowed: boolean } {
+  const origin = request.headers.get("origin");
+  if (!origin) {
+    return { headers: { vary: "Origin" }, originAllowed: true };
+  }
+  const allowlist = parseAllowedOrigins(env);
+  if (allowlist.has(origin)) {
+    return {
+      headers: {
+        ...BASE_CORS_HEADERS,
+        "access-control-allow-origin": origin,
+        vary: "Origin",
+      },
+      originAllowed: true,
+    };
+  }
+  return { headers: { vary: "Origin" }, originAllowed: false };
+}
 
 function jsonResponse(
   body: unknown,
   status = 200,
+  corsHeaders: Record<string, string> = {},
   extraHeaders?: Record<string, string>
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      ...CORS_HEADERS,
+      "x-content-type-options": "nosniff",
+      ...corsHeaders,
       ...extraHeaders,
     },
   });
+}
+
+// Lightweight per-isolate sliding-window rate limiter.
+const MAX_RATE_LIMIT_KEYS = 10_000;
+const rateLimitBuckets = new Map<string, number[]>();
+
+function checkRateLimit(
+  key: string,
+  limit: number,
+  windowMs: number
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const existing = rateLimitBuckets.get(key) ?? [];
+  const active = existing.filter((ts) => ts > cutoff);
+
+  if (active.length >= limit) {
+    const oldest = active[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    rateLimitBuckets.set(key, active);
+    return { allowed: false, retryAfterSec };
+  }
+
+  active.push(now);
+  rateLimitBuckets.set(key, active);
+  if (rateLimitBuckets.size > MAX_RATE_LIMIT_KEYS) {
+    const firstKey = rateLimitBuckets.keys().next().value;
+    if (firstKey !== undefined) {
+      rateLimitBuckets.delete(firstKey);
+    }
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function getClientIp(request: Request): string {
+  return (
+    request.headers.get("cf-connecting-ip")?.trim() ||
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    "unknown"
+  );
+}
+
+function getRequiredNonceForRecord(record: QuarantineRecord): Hex {
+  if (record.has_embedded_stamp_envelope && record.stamp_envelope_json) {
+    try {
+      const parsed = JSON.parse(record.stamp_envelope_json) as { action_ref?: unknown };
+      if (typeof parsed.action_ref === "string" && SHA256_HEX_PATTERN.test(parsed.action_ref)) {
+        return `0x${parsed.action_ref.toLowerCase()}` as Hex;
+      }
+    } catch {
+      // Fallback to envelope_id binding below.
+    }
+  }
+  return `0x${record.envelope_id.toLowerCase()}` as Hex;
+}
+
+function extractBearerOrQuarantineToken(request: Request): string | null {
+  const auth = request.headers.get("authorization")?.trim();
+  if (auth && auth.toLowerCase().startsWith("bearer ")) {
+    const token = auth.slice(7).trim();
+    if (token.length > 0) return token;
+  }
+  const qHeader = request.headers.get("x-quarantine-token")?.trim();
+  if (qHeader && qHeader.length > 0) return qHeader;
+  return null;
+}
+
+function isOperatorTokenMatch(provided: string, env: Env): boolean {
+  const operatorToken = env.OPERATOR_API_TOKEN?.trim();
+  if (!operatorToken) return false;
+  return timingSafeEqualBytes(
+    TEXT_ENCODER.encode(operatorToken),
+    TEXT_ENCODER.encode(provided)
+  );
+}
+
+function sanitizeQuarantineRecordForResponse(record: QuarantineRecord): Omit<QuarantineRecord, "quarantine_token_hash"> {
+  const { quarantine_token_hash: _omit, ...rest } = record;
+  return rest;
 }
 
 async function handleInboundEmail(
@@ -899,21 +1132,8 @@ async function handleInboundEmail(
   const rawBytes = await readStreamWithLimit(message.raw, MAX_RAW_EMAIL_BYTES);
   const parsed = await PostalMime.parse(rawBytes);
 
-  const authHeaders: Array<{ key: string; value: string }> = [...parsed.headers];
-  const envelopeAuthHeader = message.headers.get("authentication-results");
-  if (
-    envelopeAuthHeader &&
-    !authHeaders.some(
-      (h) =>
-        h.key.toLowerCase() === "authentication-results" &&
-        h.value.trim() === envelopeAuthHeader.trim()
-    )
-  ) {
-    authHeaders.push({ key: "authentication-results", value: envelopeAuthHeader });
-  }
-
   // Extract all X-STAMP-* headers strictly as untrusted hints.
-  const untrustedHints = extractUntrustedStampHints(authHeaders);
+  const untrustedHints = extractUntrustedStampHints(parsed.headers);
   message.headers.forEach((value, key) => {
     const keyLower = key.toLowerCase();
     if (keyLower.startsWith("x-stamp-") && !(keyLower in untrustedHints)) {
@@ -921,26 +1141,31 @@ async function handleInboundEmail(
     }
   });
 
-  // Strict DKIM/DMARC enforcement from Authentication-Results only.
-  const authResults = parseAuthenticationResults(authHeaders);
-  if (!authResults.dkim_pass || !authResults.dmarc_pass) {
+  // F-05 / P2.1: Trust ONLY the platform envelope Authentication-Results header
+  // verified against AUTHSERV_ID (default mx.cloudflare.net). Never inspect or
+  // merge MIME-embedded Authentication-Results headers supplied by the sender.
+  const platformAuthHeader = message.headers.get("authentication-results");
+  const authservId = (env.AUTHSERV_ID || DEFAULT_AUTHSERV_ID).trim();
+  const authResults = parseAuthenticationResultsTrusted(platformAuthHeader, authservId);
+
+  if (!authResults.authserv_id_matched || !authResults.dkim_pass || !authResults.dmarc_pass) {
     console.log(
       JSON.stringify({
         event: "email_rejected_auth",
-        from: message.from,
-        to: message.to,
+        authserv_matched: authResults.authserv_id_matched,
         dkim_pass: authResults.dkim_pass,
         dmarc_pass: authResults.dmarc_pass,
       })
     );
     message.setReject(
-      `STAMP email-gateway rejected: Authentication-Results must include dkim=pass and dmarc=pass (got dkim=${authResults.dkim_pass}, dmarc=${authResults.dmarc_pass}).`
+      `STAMP email-gateway rejected: trusted ${authservId} Authentication-Results must include dkim=pass and dmarc=pass.`
     );
     return;
   }
 
-  const inReplyTo = getHeaderValue(authHeaders, "in-reply-to");
-  const referencesHeader = getHeaderValue(authHeaders, "references");
+  const inReplyTo = message.headers.get("in-reply-to")?.trim() || getHeaderValue(parsed.headers, "in-reply-to");
+  const referencesHeader =
+    message.headers.get("references")?.trim() || getHeaderValue(parsed.headers, "references");
   const threadInfo = await deriveEmailThreadIds({
     messageId: parsed.messageId ?? null,
     inReplyTo,
@@ -949,44 +1174,58 @@ async function handleInboundEmail(
     rcptTo: message.to,
   });
 
-  const embeddedEnvelope = extractEmbeddedStampEnvelope(parsed.attachments);
-  const stampEnvelope: Record<string, unknown> =
-    embeddedEnvelope ??
-    ((await synthesizeStampEnvelope({
-      mailFrom: message.from,
-      rcptTo: message.to,
-      messageId: parsed.messageId ?? null,
-      inReplyTo: threadInfo.in_reply_to,
-      referencesFirst: threadInfo.references_first,
-      threadId: threadInfo.thread_id,
-      subject: parsed.subject ?? null,
-      textBody: parsed.text ?? null,
-      htmlBody: parsed.html ?? null,
-      env,
-    })) as unknown as Record<string, unknown>);
+  // F-10 / F-11 / P2.3: Only accept strictly validated embedded STAMP envelopes
+  // bound to SMTP MAIL FROM and RCPT TO. Never convert plaintext email into fake ciphertext.
+  const embeddedEnvelope = extractAndValidateEmbeddedStampEnvelope(
+    parsed.attachments,
+    message.from,
+    message.to
+  );
 
-  // Allowlist bypass: skip quarantine and forward directly to relay/.
+  // Allowlist bypass: only forward cryptographically valid embedded encrypted envelopes to relay/.
   if (isSenderAllowlisted(message.from, message.to, env)) {
-    const relayResp = await forwardToRelay(env, stampEnvelope);
+    if (!embeddedEnvelope) {
+      console.log(
+        JSON.stringify({
+          event: "email_allowlisted_rejected_no_envelope",
+          thread_id: threadInfo.thread_id,
+        })
+      );
+      message.setReject(
+        "STAMP email-gateway rejected: zero-knowledge relay requires a valid application/stamp-envelope+json part bound to MAIL FROM and RCPT TO."
+      );
+      return;
+    }
+
+    const relayResp = await forwardToRelay(env, embeddedEnvelope);
     console.log(
       JSON.stringify({
         event: "email_allowlisted_forwarded",
-        from: message.from,
-        to: message.to,
         thread_id: threadInfo.thread_id,
         relay_status: relayResp.status,
-        has_embedded_envelope: embeddedEnvelope !== null,
       })
     );
+    if (!relayResp.ok) {
+      message.setReject(`STAMP relay rejected allowlisted envelope (HTTP ${relayResp.status}).`);
+    }
     return;
   }
 
-  // Unpaid non-allowlisted: Hold-and-Challenge inside QuarantineDO (48h TTL alarm).
-  const ttlMs = resolveTtlMs(env);
+  // P2.2: Validate PAY_DOMAIN before quarantining so we never send broken stamp.local links.
   const envelopeId = await sha256Hex(
     `${message.from}|${message.to}|${parsed.messageId ?? ""}|${crypto.randomUUID()}`
   );
+  const payUrl = buildPayUrl(envelopeId, env);
+  if (!payUrl) {
+    message.setReject("STAMP email-gateway misconfigured: PAY_DOMAIN must be a valid public hostname.");
+    return;
+  }
 
+  // Generate per-quarantine secret token (SHA-256 hash stored in DO; plaintext sent only in reply).
+  const quarantineToken = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  const quarantineTokenHash = await sha256Hex(quarantineToken);
+
+  const ttlMs = resolveTtlMs(env);
   const attachments: QuarantineAttachmentSummary[] = parsed.attachments.map((att) => {
     const bytes = attachmentToBytes(att.content);
     return {
@@ -1006,6 +1245,7 @@ async function handleInboundEmail(
   const stub = env.QUARANTINE_DO.getByName(`quarantine:${envelopeId}`);
   const stored = await stub.storeQuarantinedEmail({
     envelope_id: envelopeId,
+    quarantine_token_hash: quarantineTokenHash,
     mail_from: message.from,
     rcpt_to: message.to,
     message_id: parsed.messageId ?? null,
@@ -1017,7 +1257,7 @@ async function handleInboundEmail(
     to_addresses: toAddresses.length > 0 ? toAddresses : [message.to],
     text_body: parsed.text ?? null,
     html_body: parsed.html ?? null,
-    stamp_envelope_json: JSON.stringify(stampEnvelope),
+    stamp_envelope_json: embeddedEnvelope ? JSON.stringify(embeddedEnvelope) : "",
     has_embedded_stamp_envelope: embeddedEnvelope !== null,
     auth_results: authResults,
     untrusted_stamp_hints: untrustedHints,
@@ -1025,28 +1265,28 @@ async function handleInboundEmail(
     ttl_ms: ttlMs,
   });
 
-  const payUrl = buildPayUrl(envelopeId, env);
   const rawReply = buildHoldAndChallengeReplyRaw({
     from: message.to,
     to: message.from,
     originalSubject: parsed.subject ?? null,
     originalMessageId: parsed.messageId ?? null,
     payUrl,
+    quarantineToken,
     priceUsdc: env.DEFAULT_PRICE_USDC || "50000",
     network: env.DEFAULT_NETWORK || "eip155:84532",
   });
 
   await message.reply(new EmailMessage(message.to, message.from, rawReply));
 
+  // Do NOT log full envelope_id, pay_url, or quarantineToken.
   console.log(
     JSON.stringify({
       event: "email_quarantined_challenge_sent",
-      envelope_id: envelopeId,
-      rcpt_to: message.to,
+      envelope_id_prefix: envelopeId.slice(0, 12),
       thread_id: threadInfo.thread_id,
       dkim_pass: authResults.dkim_pass,
       dmarc_pass: authResults.dmarc_pass,
-      pay_url: payUrl,
+      has_embedded_envelope: embeddedEnvelope !== null,
       expires_at: stored.expires_at,
     })
   );
@@ -1055,16 +1295,48 @@ async function handleInboundEmail(
 async function handleGetPay(
   envelopeId: string,
   request: Request,
-  env: Env
+  env: Env,
+  corsHeaders: Record<string, string>
 ): Promise<Response> {
-  if (!/^[0-9a-f]{64}$/.test(envelopeId)) {
-    return jsonResponse({ error: "invalid_envelope_id", message: "Expected 64-char hex envelope_id." }, 400);
+  if (!SHA256_HEX_PATTERN.test(envelopeId)) {
+    return jsonResponse(
+      { error: "invalid_envelope_id", message: "Expected 64-char hex envelope_id." },
+      400,
+      corsHeaders
+    );
+  }
+
+  if (!isValidNonZeroPayee(env.RELAY_PAY_TO_ADDRESS)) {
+    return jsonResponse(
+      {
+        error: "payment_payee_unconfigured",
+        message: "RELAY_PAY_TO_ADDRESS secret is not configured on the email gateway.",
+      },
+      503,
+      corsHeaders
+    );
+  }
+
+  const payUrl = buildPayUrl(envelopeId, env);
+  if (!payUrl) {
+    return jsonResponse(
+      {
+        error: "pay_domain_unconfigured",
+        message: "PAY_DOMAIN must be configured to a valid public hostname.",
+      },
+      503,
+      corsHeaders
+    );
   }
 
   const stub = env.QUARANTINE_DO.getByName(`quarantine:${envelopeId}`);
   const record = await stub.getQuarantineRecord(envelopeId);
   if (!record) {
-    return jsonResponse({ error: "not_found", message: "Quarantined email not found or expired." }, 404);
+    return jsonResponse(
+      { error: "not_found", message: "Quarantined email not found or expired." },
+      404,
+      corsHeaders
+    );
   }
 
   const wantsHtml = (request.headers.get("accept") ?? "").includes("text/html");
@@ -1074,7 +1346,8 @@ async function handleGetPay(
     network,
     network === "eip155:84532" ? env.BASE_SEPOLIA_USDC_CONTRACT : undefined
   );
-  const payTo = env.RELAY_PAY_TO_ADDRESS || ZERO_ADDRESS;
+  const payTo = env.RELAY_PAY_TO_ADDRESS.trim();
+  const requiredNonce = getRequiredNonceForRecord(record);
   const cspHeader =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'";
 
@@ -1095,31 +1368,48 @@ async function handleGetPay(
           expiresAt: record.expires_at,
           settlementTxHash: record.settlement_tx_hash,
           settledAt: record.settled_at,
+          requiredNonce,
         }),
         {
           status: 200,
           headers: {
             "content-type": "text/html; charset=utf-8",
             "content-security-policy": cspHeader,
+            "x-content-type-options": "nosniff",
           },
         }
       );
     }
 
-    return jsonResponse({
-      ok: true,
-      envelope_id: envelopeId,
-      status: "SETTLED",
-      settlement_tx_hash: record.settlement_tx_hash,
-      settled_at: record.settled_at,
-    });
+    return jsonResponse(
+      {
+        ok: true,
+        envelope_id: envelopeId,
+        status: "SETTLED",
+        settlement_tx_hash: record.settlement_tx_hash,
+        settled_at: record.settled_at,
+      },
+      200,
+      corsHeaders
+    );
   }
 
-  const { headerBase64, challenge } = buildPaymentRequiredChallenge(
+  const challengePack = buildPaymentRequiredChallenge(
     envelopeId,
     env,
-    request.url
+    request.url,
+    requiredNonce
   );
+  if (!challengePack) {
+    return jsonResponse(
+      {
+        error: "payment_payee_unconfigured",
+        message: "RELAY_PAY_TO_ADDRESS secret is not configured on the email gateway.",
+      },
+      503,
+      corsHeaders
+    );
+  }
 
   if (wantsHtml) {
     return new Response(
@@ -1137,13 +1427,15 @@ async function handleGetPay(
         expiresAt: record.expires_at,
         privyAppId: env.PRIVY_APP_ID,
         settleUrl: new URL(`/pay/${envelopeId}/settle`, request.url).toString(),
+        requiredNonce,
       }),
       {
         status: 402,
         headers: {
           "content-type": "text/html; charset=utf-8",
           "content-security-policy": cspHeader,
-          "PAYMENT-REQUIRED": headerBase64,
+          "x-content-type-options": "nosniff",
+          "PAYMENT-REQUIRED": challengePack.headerBase64,
         },
       }
     );
@@ -1154,60 +1446,140 @@ async function handleGetPay(
       ok: false,
       envelope_id: envelopeId,
       status: record.payment_status,
-      pay_url: buildPayUrl(envelopeId, env),
+      pay_url: payUrl,
       thread_id: record.thread_id,
       dkim_pass: record.dkim_pass,
       dmarc_pass: record.dmarc_pass,
       expires_at: record.expires_at,
-      payment_required: challenge,
+      required_nonce: requiredNonce,
+      payment_required: challengePack.challenge,
     },
     402,
-    { "PAYMENT-REQUIRED": headerBase64 }
+    corsHeaders,
+    { "PAYMENT-REQUIRED": challengePack.headerBase64 }
   );
 }
 
 async function handleSettlePay(
   envelopeId: string,
   request: Request,
-  env: Env
+  env: Env,
+  corsHeaders: Record<string, string>
 ): Promise<Response> {
-  if (!/^[0-9a-f]{64}$/.test(envelopeId)) {
-    return jsonResponse({ error: "invalid_envelope_id", message: "Expected 64-char hex envelope_id." }, 400);
+  const clientIp = getClientIp(request);
+  const ipLimit = checkRateLimit(`settle:ip:${clientIp}`, 20, 60_000);
+  if (!ipLimit.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", message: "Too many settlement attempts." },
+      429,
+      corsHeaders,
+      { "Retry-After": String(ipLimit.retryAfterSec) }
+    );
+  }
+
+  if (!SHA256_HEX_PATTERN.test(envelopeId)) {
+    return jsonResponse(
+      { error: "invalid_envelope_id", message: "Expected 64-char hex envelope_id." },
+      400,
+      corsHeaders
+    );
+  }
+
+  const envLimit = checkRateLimit(`settle:env:${envelopeId}`, 10, 60_000);
+  if (!envLimit.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", message: "Too many settlement attempts for this envelope." },
+      429,
+      corsHeaders,
+      { "Retry-After": String(envLimit.retryAfterSec) }
+    );
+  }
+
+  if (!isValidNonZeroPayee(env.RELAY_PAY_TO_ADDRESS)) {
+    return jsonResponse(
+      {
+        error: "payment_payee_unconfigured",
+        message: "RELAY_PAY_TO_ADDRESS secret is not configured on the email gateway.",
+      },
+      503,
+      corsHeaders
+    );
   }
 
   const stub = env.QUARANTINE_DO.getByName(`quarantine:${envelopeId}`);
   const record = await stub.getQuarantineRecord(envelopeId);
   if (!record) {
-    return jsonResponse({ error: "not_found", message: "Quarantined email not found or expired." }, 404);
+    return jsonResponse(
+      { error: "not_found", message: "Quarantined email not found or expired." },
+      404,
+      corsHeaders
+    );
   }
 
   if (record.payment_status === "SETTLED") {
-    return jsonResponse({
-      ok: true,
-      already_settled: true,
-      envelope_id: envelopeId,
-      settlement_tx_hash: record.settlement_tx_hash,
-    });
+    return jsonResponse(
+      {
+        ok: true,
+        already_settled: true,
+        envelope_id: envelopeId,
+        settlement_tx_hash: record.settlement_tx_hash,
+      },
+      200,
+      corsHeaders
+    );
   }
+
+  const requiredNonce = getRequiredNonceForRecord(record);
 
   let paymentHeader = request.headers.get("PAYMENT-SIGNATURE");
   if (!paymentHeader) {
+    const contentLen = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLen) && contentLen > MAX_SETTLE_BODY_BYTES) {
+      return jsonResponse(
+        { error: "payload_too_large", message: "Settlement body exceeds size limit." },
+        413,
+        corsHeaders
+      );
+    }
     try {
-      const body = (await request.json()) as { paymentSignature?: string };
-      if (typeof body?.paymentSignature === "string") {
-        paymentHeader = body.paymentSignature;
+      const rawText = await request.text();
+      if (TEXT_ENCODER.encode(rawText).byteLength > MAX_SETTLE_BODY_BYTES) {
+        return jsonResponse(
+          { error: "payload_too_large", message: "Settlement body exceeds size limit." },
+          413,
+          corsHeaders
+        );
+      }
+      if (rawText.trim().length > 0) {
+        const body = JSON.parse(rawText) as { paymentSignature?: string };
+        if (typeof body?.paymentSignature === "string") {
+          paymentHeader = body.paymentSignature;
+        }
       }
     } catch {
-      // No JSON body provided.
+      // Malformed or empty JSON body treated as missing paymentSignature.
     }
   }
 
   if (!paymentHeader) {
-    const { headerBase64 } = buildPaymentRequiredChallenge(envelopeId, env, request.url);
+    const challengePack = buildPaymentRequiredChallenge(
+      envelopeId,
+      env,
+      request.url,
+      requiredNonce
+    );
+    if (!challengePack) {
+      return jsonResponse(
+        { error: "payment_payee_unconfigured", message: "RELAY_PAY_TO_ADDRESS is not configured." },
+        503,
+        corsHeaders
+      );
+    }
     return jsonResponse(
       { error: "payment_required", message: "Missing x402 v2 PAYMENT-SIGNATURE header." },
       402,
-      { "PAYMENT-REQUIRED": headerBase64 }
+      corsHeaders,
+      { "PAYMENT-REQUIRED": challengePack.headerBase64 }
     );
   }
 
@@ -1215,18 +1587,50 @@ async function handleSettlePay(
   try {
     decoded = decodeJsonBase64<Record<string, unknown>>(paymentHeader);
   } catch {
-    return jsonResponse({ error: "invalid_payment_signature", message: "Invalid Base64 JSON PAYMENT-SIGNATURE." }, 400);
+    return jsonResponse(
+      { error: "invalid_payment_signature", message: "Invalid Base64 JSON PAYMENT-SIGNATURE." },
+      400,
+      corsHeaders
+    );
   }
 
   const payloadObj = isRecord(decoded.payload) ? decoded.payload : decoded;
   const authObj = isRecord(payloadObj.authorization) ? payloadObj.authorization : decoded;
   const acceptedObj = isRecord(decoded.accepted) ? decoded.accepted : {};
 
+  const expectedNetwork = (env.DEFAULT_NETWORK || "eip155:84532").toLowerCase();
   const network = String(
-    acceptedObj.network ?? decoded.network ?? env.DEFAULT_NETWORK ?? "eip155:84532"
+    acceptedObj.network ?? decoded.network ?? expectedNetwork
   ).toLowerCase();
   if (!SUPPORTED_NETWORKS.has(network)) {
-    return jsonResponse({ error: "unsupported_network", message: `Unsupported network '${network}'.` }, 400);
+    return jsonResponse(
+      { error: "unsupported_network", message: `Unsupported network '${network}'.` },
+      400,
+      corsHeaders
+    );
+  }
+  if (network !== expectedNetwork) {
+    return jsonResponse(
+      { error: "payment_network_mismatch", message: `Expected network '${expectedNetwork}'.` },
+      400,
+      corsHeaders
+    );
+  }
+
+  const tokenContract = getUsdcContractForNetwork(
+    network,
+    network === "eip155:84532" ? env.BASE_SEPOLIA_USDC_CONTRACT : undefined
+  );
+  if (
+    typeof acceptedObj.asset === "string" &&
+    acceptedObj.asset.trim().length > 0 &&
+    acceptedObj.asset.trim().toLowerCase() !== tokenContract.toLowerCase()
+  ) {
+    return jsonResponse(
+      { error: "payment_asset_mismatch", message: "x402 asset does not match configured USDC contract." },
+      400,
+      corsHeaders
+    );
   }
 
   const from = authObj.from;
@@ -1237,32 +1641,57 @@ async function handleSettlePay(
   const nonce = authObj.nonce;
 
   if (typeof from !== "string" || !EVM_ADDRESS_PATTERN.test(from)) {
-    return jsonResponse({ error: "invalid_payment_signature", message: "Invalid x402 'from' address." }, 400);
+    return jsonResponse({ error: "invalid_payment_signature", message: "Invalid x402 'from' address." }, 400, corsHeaders);
   }
   if (typeof to !== "string" || !EVM_ADDRESS_PATTERN.test(to)) {
-    return jsonResponse({ error: "invalid_payment_signature", message: "Invalid x402 'to' address." }, 400);
+    return jsonResponse({ error: "invalid_payment_signature", message: "Invalid x402 'to' address." }, 400, corsHeaders);
+  }
+  if (from.toLowerCase() === to.toLowerCase()) {
+    return jsonResponse({ error: "self_payment_not_allowed", message: "x402 'from' and 'to' must differ." }, 400, corsHeaders);
   }
   if (typeof value !== "string" || !UINT_STRING_PATTERN.test(value)) {
-    return jsonResponse({ error: "invalid_payment_signature", message: "Invalid x402 'value'." }, 400);
+    return jsonResponse({ error: "invalid_payment_signature", message: "Invalid x402 'value'." }, 400, corsHeaders);
   }
   if (typeof nonce !== "string" || !BYTES32_HEX_PATTERN.test(nonce)) {
-    return jsonResponse({ error: "invalid_payment_signature", message: "Invalid x402 'nonce'." }, 400);
+    return jsonResponse({ error: "invalid_payment_signature", message: "Invalid x402 'nonce'." }, 400, corsHeaders);
+  }
+  if (nonce.toLowerCase() !== requiredNonce) {
+    return jsonResponse(
+      {
+        error: "payment_nonce_action_mismatch",
+        message: "x402 'nonce' must match the required message binding nonce.",
+      },
+      400,
+      corsHeaders
+    );
   }
 
   const validAfter = Number(validAfterRaw);
   const validBefore = Number(validBeforeRaw);
   const nowSec = Math.floor(Date.now() / 1000);
   if (!Number.isFinite(validAfter) || !Number.isFinite(validBefore) || nowSec < validAfter || nowSec > validBefore) {
-    return jsonResponse({ error: "invalid_payment_window", message: "x402 authorization window invalid or expired." }, 400);
+    return jsonResponse(
+      { error: "invalid_payment_window", message: "x402 authorization window invalid or expired." },
+      400,
+      corsHeaders
+    );
   }
 
   const requiredPrice = BigInt(env.DEFAULT_PRICE_USDC || "50000");
   if (BigInt(value) < requiredPrice) {
-    return jsonResponse({ error: "insufficient_amount", message: `Minimum required is ${requiredPrice.toString()}.` }, 400);
+    return jsonResponse(
+      { error: "insufficient_amount", message: `Minimum required is ${requiredPrice.toString()}.` },
+      400,
+      corsHeaders
+    );
   }
 
-  if (env.RELAY_PAY_TO_ADDRESS && env.RELAY_PAY_TO_ADDRESS.toLowerCase() !== to.toLowerCase()) {
-    return jsonResponse({ error: "pay_to_mismatch", message: "x402 'to' does not match RELAY_PAY_TO_ADDRESS." }, 400);
+  if (env.RELAY_PAY_TO_ADDRESS.trim().toLowerCase() !== to.toLowerCase()) {
+    return jsonResponse(
+      { error: "pay_to_mismatch", message: "x402 'to' does not match RELAY_PAY_TO_ADDRESS." },
+      400,
+      corsHeaders
+    );
   }
 
   const sigParsed = parseEip3009Signature({
@@ -1272,13 +1701,13 @@ async function handleSettlePay(
     s: payloadObj.s ?? decoded.s,
   });
   if (!sigParsed.ok) {
-    return jsonResponse({ error: "invalid_payment_signature", message: sigParsed.error }, 400);
+    return jsonResponse(
+      { error: "invalid_payment_signature", message: sigParsed.error },
+      400,
+      corsHeaders
+    );
   }
 
-  const tokenContract = getUsdcContractForNetwork(
-    network,
-    network === "eip155:84532" ? env.BASE_SEPOLIA_USDC_CONTRACT : undefined
-  );
   const domain = buildEip3009Domain(network, tokenContract);
   const sigValid = await verifyTransferWithAuthorizationSignature(
     {
@@ -1293,47 +1722,111 @@ async function handleSettlePay(
     domain
   );
   if (!sigValid) {
-    return jsonResponse({ error: "invalid_eip3009_signature", message: "EIP-712 TransferWithAuthorization signature invalid." }, 403);
-  }
-
-  if (env.ALCHEMY_RPC_URL && env.ALCHEMY_RPC_URL.trim().length > 0) {
-    const authState = await checkAuthorizationStateOnChain(
-      env.ALCHEMY_RPC_URL,
-      tokenContract,
-      from.toLowerCase() as Address,
-      nonce.toLowerCase() as Hex
-    );
-    if (!authState.ok) {
-      return jsonResponse({ error: "rpc_unavailable", message: authState.error }, 502);
-    }
-    if (authState.used) {
-      return jsonResponse({ error: "authorization_already_used", message: "EIP-3009 nonce already consumed on-chain." }, 402);
-    }
-  }
-
-  // Forward to relay/ (via Service Binding or HTTP RELAY_URL) with PAYMENT-SIGNATURE so
-  // relay PaymentLockDO + InboxDO stay authoritative.
-  const stampEnvelopeObj = JSON.parse(record.stamp_envelope_json) as Record<string, unknown>;
-  const relayResp = await forwardToRelay(env, stampEnvelopeObj, paymentHeader);
-  if (!relayResp.ok) {
-    const errText = await relayResp.text();
     return jsonResponse(
-      { error: "relay_release_failed", relay_status: relayResp.status, message: errText },
-      relayResp.status >= 400 ? relayResp.status : 502
+      { error: "invalid_eip3009_signature", message: "EIP-712 TransferWithAuthorization signature invalid." },
+      403,
+      corsHeaders
     );
   }
 
-  const relayJson = (await relayResp.json().catch(() => ({}))) as {
-    receipt?: { payment_tx_hash?: string | null };
-  };
-  const txHash = relayJson.receipt?.payment_tx_hash ?? null;
+  if (!env.ALCHEMY_RPC_URL || env.ALCHEMY_RPC_URL.trim().length === 0) {
+    return jsonResponse(
+      { error: "payment_rpc_unconfigured", message: "ALCHEMY_RPC_URL secret is required to settle payments." },
+      503,
+      corsHeaders
+    );
+  }
+
+  const authState = await checkAuthorizationStateOnChain(
+    env.ALCHEMY_RPC_URL.trim(),
+    tokenContract,
+    from.toLowerCase() as Address,
+    nonce.toLowerCase() as Hex
+  );
+  if (!authState.ok) {
+    return jsonResponse({ error: "rpc_unavailable", message: authState.error }, 502, corsHeaders);
+  }
+  if (authState.used) {
+    return jsonResponse(
+      { error: "authorization_already_used", message: "EIP-3009 nonce already consumed on-chain." },
+      402,
+      corsHeaders
+    );
+  }
+
+  let txHash: string | null = null;
+  let releasedToRelay = false;
+
+  if (record.has_embedded_stamp_envelope && record.stamp_envelope_json) {
+    // Forward cryptographically valid encrypted envelope to relay/ (authoritative PaymentLockDO + InboxDO).
+    const stampEnvelopeObj = JSON.parse(record.stamp_envelope_json) as Record<string, unknown>;
+    const relayResp = await forwardToRelay(env, stampEnvelopeObj, paymentHeader);
+    if (!relayResp.ok) {
+      const errText = await relayResp.text();
+      return jsonResponse(
+        { error: "relay_release_failed", relay_status: relayResp.status, message: errText },
+        relayResp.status >= 400 ? relayResp.status : 502,
+        corsHeaders
+      );
+    }
+    const relayJson = (await relayResp.json().catch(() => ({}))) as {
+      receipt?: { payment_tx_hash?: string | null };
+    };
+    const candidateHash = relayJson.receipt?.payment_tx_hash ?? null;
+    if (!candidateHash || !BYTES32_HEX_PATTERN.test(candidateHash)) {
+      return jsonResponse(
+        { error: "relay_missing_tx_hash", message: "Relay did not return a confirmed on-chain transaction hash." },
+        502,
+        corsHeaders
+      );
+    }
+    txHash = candidateHash;
+    releasedToRelay = true;
+  } else {
+    // Quarantine-only SMTP email (no encrypted STAMP envelope):
+    // NEVER forward plaintext to the zero-knowledge relay. Settle on-chain directly.
+    if (!isValidFacilitatorKey(env.RELAY_FACILITATOR_PRIVATE_KEY)) {
+      return jsonResponse(
+        {
+          error: "payment_facilitator_unconfigured",
+          message: "RELAY_FACILITATOR_PRIVATE_KEY secret is required to settle quarantined email payments.",
+        },
+        503,
+        corsHeaders
+      );
+    }
+    const txResult = await submitTransferWithAuthorizationOnChain({
+      rpcUrl: env.ALCHEMY_RPC_URL.trim(),
+      network,
+      tokenContract,
+      facilitatorPrivateKey: env.RELAY_FACILITATOR_PRIVATE_KEY.trim() as Hex,
+      auth: {
+        from: from.toLowerCase() as Address,
+        to: to.toLowerCase() as Address,
+        value: BigInt(value),
+        validAfter: BigInt(validAfter),
+        validBefore: BigInt(validBefore),
+        nonce: nonce.toLowerCase() as Hex,
+      },
+      sig: sigParsed.sig,
+    });
+    if (!txResult.ok) {
+      return jsonResponse(
+        { error: "payment_settlement_failed", message: txResult.error },
+        txResult.definitiveRevert ? 402 : 502,
+        corsHeaders
+      );
+    }
+    txHash = txResult.txHash;
+  }
+
   await stub.markSettled(envelopeId, txHash);
 
   console.log(
     JSON.stringify({
-      event: "quarantine_settled_released",
-      envelope_id: envelopeId,
-      tx_hash: txHash,
+      event: "quarantine_settled",
+      envelope_id_prefix: envelopeId.slice(0, 12),
+      released_to_relay: releasedToRelay,
       network,
     })
   );
@@ -1344,9 +1837,10 @@ async function handleSettlePay(
       envelope_id: envelopeId,
       status: "SETTLED",
       settlement_tx_hash: txHash,
-      released_to_relay: true,
+      released_to_relay: releasedToRelay,
     },
     200,
+    corsHeaders,
     {
       "PAYMENT-RESPONSE": encodeJsonBase64({
         x402Version: 2,
@@ -1373,8 +1867,6 @@ export default {
       console.error(
         JSON.stringify({
           event: "email_quarantine_failed",
-          from: message.from,
-          to: message.to,
           error: reason,
         })
       );
@@ -1389,57 +1881,129 @@ export default {
   ): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
+    const { headers: corsHeaders, originAllowed } = buildCorsHeaders(request, env);
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      if (!originAllowed) {
+        return jsonResponse(
+          { error: "cors_origin_denied", message: "Origin is not in CORS_ORIGINS allowlist." },
+          403,
+          corsHeaders
+        );
+      }
+      return new Response(null, { status: 204, headers: corsHeaders });
     }
 
     if (request.method === "GET" && pathname === "/health") {
-      return jsonResponse({
-        ok: true,
-        service: "stamp-email-gateway",
-        quarantine_ttl_hours: Number(env.QUARANTINE_TTL_HOURS ?? DEFAULT_TTL_HOURS),
-        pay_domain: env.PAY_DOMAIN || DEFAULT_PAY_DOMAIN,
-        relay_mode: env.RELAY_SERVICE ? "service_binding" : "http",
-      });
+      const domainValid = isValidPayDomain(env);
+      return jsonResponse(
+        {
+          ok: true,
+          service: "stamp-email-gateway",
+          quarantine_ttl_hours: Number(env.QUARANTINE_TTL_HOURS ?? DEFAULT_TTL_HOURS),
+          pay_domain_configured: domainValid.ok,
+          pay_domain: domainValid.ok ? domainValid.domain : null,
+          relay_mode: env.RELAY_SERVICE ? "service_binding" : "http",
+          authserv_id: (env.AUTHSERV_ID || DEFAULT_AUTHSERV_ID).trim(),
+          settlement_required: true,
+        },
+        200,
+        corsHeaders
+      );
     }
 
     const settleMatch = pathname.match(/^\/pay\/([0-9a-f]{64})\/settle$/);
     if (request.method === "POST" && settleMatch) {
-      return await handleSettlePay(settleMatch[1], request, env);
+      return await handleSettlePay(settleMatch[1], request, env, corsHeaders);
     }
 
     const payMatch = pathname.match(/^\/pay\/([0-9a-f]{64})$/);
     if (request.method === "GET" && payMatch) {
-      return await handleGetPay(payMatch[1], request, env);
+      return await handleGetPay(payMatch[1], request, env, corsHeaders);
     }
 
+    // F-06 / P1.2: Quarantine read/delete strictly requires OPERATOR_API_TOKEN or per-quarantine token.
+    // Unauthenticated callers always get 401 (no existence oracle).
     if (pathname.startsWith("/v1/quarantine/")) {
-      const envelopeId = decodeURIComponent(pathname.slice("/v1/quarantine/".length));
-      if (!/^[0-9a-f]{64}$/.test(envelopeId)) {
+      const clientIp = getClientIp(request);
+      const limitCheck = checkRateLimit(`quarantine:ip:${clientIp}`, 60, 60_000);
+      if (!limitCheck.allowed) {
         return jsonResponse(
-          { error: "invalid_envelope_id", message: "Expected 64-char hex SHA-256 envelope_id." },
-          400
+          { error: "rate_limited", message: "Too many quarantine API requests." },
+          429,
+          corsHeaders,
+          { "Retry-After": String(limitCheck.retryAfterSec) }
         );
       }
 
+      const providedToken = extractBearerOrQuarantineToken(request);
+      if (!providedToken) {
+        return jsonResponse(
+          { error: "auth_required", message: "Quarantine API requires Authorization: Bearer <token> or X-Quarantine-Token." },
+          401,
+          corsHeaders
+        );
+      }
+
+      const envelopeId = decodeURIComponent(pathname.slice("/v1/quarantine/".length));
+      if (!SHA256_HEX_PATTERN.test(envelopeId)) {
+        return jsonResponse(
+          { error: "invalid_envelope_id", message: "Expected 64-char hex SHA-256 envelope_id." },
+          400,
+          corsHeaders
+        );
+      }
+
+      const isOperator = isOperatorTokenMatch(providedToken, env);
       const stub = env.QUARANTINE_DO.getByName(`quarantine:${envelopeId}`);
-      if (request.method === "GET") {
-        const record = await stub.getQuarantineRecord(envelopeId);
-        if (!record) {
-          return jsonResponse({ error: "not_found", message: "Quarantine record not found or expired." }, 404);
+      const record = await stub.getQuarantineRecord(envelopeId);
+
+      if (!isOperator) {
+        if (!record || !record.quarantine_token_hash) {
+          return jsonResponse(
+            { error: "unauthorized", message: "Invalid quarantine credentials." },
+            401,
+            corsHeaders
+          );
         }
-        return jsonResponse({ ok: true, record });
+        const providedHash = await sha256Hex(providedToken);
+        const hashMatches = timingSafeEqualBytes(
+          TEXT_ENCODER.encode(record.quarantine_token_hash),
+          TEXT_ENCODER.encode(providedHash)
+        );
+        if (!hashMatches) {
+          return jsonResponse(
+            { error: "unauthorized", message: "Invalid quarantine credentials." },
+            401,
+            corsHeaders
+          );
+        }
+      }
+
+      if (request.method === "GET") {
+        if (!record) {
+          return jsonResponse(
+            { error: "not_found", message: "Quarantine record not found or expired." },
+            404,
+            corsHeaders
+          );
+        }
+        return jsonResponse(
+          { ok: true, record: sanitizeQuarantineRecordForResponse(record) },
+          200,
+          corsHeaders
+        );
       }
       if (request.method === "DELETE") {
         const res = await stub.purgeQuarantineRecord(envelopeId);
-        return jsonResponse({ ok: true, deleted: res.deleted });
+        return jsonResponse({ ok: true, deleted: res.deleted }, 200, corsHeaders);
       }
     }
 
     return jsonResponse(
       { error: "not_found", message: `No route for ${request.method} ${pathname}` },
-      404
+      404,
+      corsHeaders
     );
   },
 } satisfies ExportedHandler<Env>;

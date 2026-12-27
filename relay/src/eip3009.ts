@@ -288,9 +288,10 @@ export async function checkAuthorizationStateOnChain(
 }
 
 /**
- * Optional on-chain settlement executor when `RELAY_FACILITATOR_PRIVATE_KEY` is configured.
- * Submits `transferWithAuthorization(from, to, value, validAfter, validBefore, nonce, v, r, s)`
- * to the USDC contract via `rpcUrl`.
+ * Mandatory on-chain settlement executor using `RELAY_FACILITATOR_PRIVATE_KEY`.
+ * Submits `transferWithAuthorization(from, to, value, validAfter, validBefore, nonce, v, r, s)`,
+ * waits for the mined receipt (`status === "success"`), and re-verifies
+ * `authorizationState(from, nonce) === true` on-chain before returning `ok: true`.
  */
 export async function submitTransferWithAuthorizationOnChain(params: {
   rpcUrl: string;
@@ -329,6 +330,40 @@ export async function submitTransferWithAuthorizationOnChain(params: {
     });
 
     const txHash = await walletClient.writeContract(request);
+    const receipt = await publicClient.waitForTransactionReceipt({
+      hash: txHash,
+      confirmations: 1,
+    });
+
+    if (receipt.status !== "success") {
+      return {
+        ok: false,
+        definitiveRevert: true,
+        error: `transferWithAuthorization reverted on-chain (tx: ${txHash}).`,
+      };
+    }
+
+    const postState = await checkAuthorizationStateOnChain(
+      params.rpcUrl,
+      params.tokenContract,
+      params.auth.from,
+      params.auth.nonce
+    );
+    if (!postState.ok) {
+      return {
+        ok: false,
+        definitiveRevert: false,
+        error: `Post-settlement authorizationState check failed: ${postState.error}`,
+      };
+    }
+    if (!postState.used) {
+      return {
+        ok: false,
+        definitiveRevert: true,
+        error: `Post-settlement authorizationState(from, nonce) is still false after receipt ${txHash}.`,
+      };
+    }
+
     return { ok: true, txHash };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

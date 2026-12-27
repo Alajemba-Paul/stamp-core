@@ -50,6 +50,7 @@ export interface KvPutOptions {
 
 export interface QuarantineRecordInput {
   envelope_id: string;
+  quarantine_token_hash?: string | null;
   mail_from: string;
   rcpt_to: string;
   message_id: string | null;

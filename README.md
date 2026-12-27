@@ -67,12 +67,14 @@ stamp-core/
 ```
 
 ### Non-Negotiable Invariants
-1. **Atomic Payment Lock Separation:** `PaymentLockDO` (`lock:{network}:{from}:{nonce}`) performs a zero-`await` SQLite `INSERT OR IGNORE ... RETURNING lock_key` (`PENDING`, no short TTL). Ciphertext is written to `InboxDO` **only after** settlement resolves to `CONFIRMED`.
+1. **Fail-Closed Atomic Payment Settlement:** `PaymentLockDO` (`lock:{network}:{from}:{nonce}`) performs a zero-`await` SQLite `INSERT OR IGNORE ... RETURNING lock_key` (`PENDING`, no short TTL). EIP-3009 `nonce` must equal `0x` + `action_ref` (or `0x` + `envelope_id` on quarantine-only email). Missing `RELAY_FACILITATOR_PRIVATE_KEY`, `ALCHEMY_RPC_URL`, or `RELAY_PAY_TO_ADDRESS` fails closed with HTTP `503`. Ciphertext is written to `InboxDO` **only after** `transferWithAuthorization` is mined (`receipt.status === "success"`) and post-settlement `authorizationState === true`.
 2. **Idempotent Delivery:** `action_ref = sha256(sender_id + recipient_handle + payload_hash + thread_id)`. `InboxDO` preserves receipt tombstones across ACKs so retries safely return HTTP `200` and never double-charge.
-3. **Zero-Knowledge Native Relay:** `relay/` rejects plaintext fields (`400`) and stores only ciphertext + routing metadata. Decryption happens strictly client-side in `mcp/`. Signed `POST /v1/ack` deletes the hot copy.
-4. **Same-Owner Bypass:** `peer_handoff` envelopes signed by `OWNER_SIG_PUBKEY` bypass x402 (`$0.00`) for real-time cross-harness state snapshots.
-5. **Email Quarantine & Auth:** Unpaid SMTP messages never touch `InboxDO`. `Authentication-Results` must contain both `dkim=pass` and `dmarc=pass`. `X-STAMP-*` headers are quarantined strictly as untrusted hints.
-6. **Crypto-Agility:** Every envelope explicitly declares `sig_alg` (default `"ed25519"`, slot for `"ml-dsa-65"`) and `enc_alg` (default `"x25519-aes256gcm"`, slots for `"ml-kem-768"` / `"ml-kem-768-aes256gcm"`).
+3. **Zero-Knowledge Native Relay:** `relay/` rejects plaintext fields (`400`), caps request bodies at 512 KiB and ciphertext at 256 KiB (`413`), and stores only ciphertext + routing metadata. Decryption happens strictly client-side in `mcp/`.
+4. **Authenticated Reads, Same-Owner Bypass & ACK:** `peer_handoff` bypasses x402 (`$0.00`) only when signed by `OWNER_SIG_PUBKEY`. `GET /v1/inbox/:handle` requires signed `STAMP-LIST-v1` headers (`401` missing / `403` invalid or expired ±5m). `POST /v1/ack` requires `OWNER_SIG_PUBKEY`, ±5m timestamp skew, and a valid `STAMP-ACK-v1` signature.
+5. **Email Quarantine & Trusted Auth:** Unpaid SMTP messages never touch `InboxDO`. `email-gateway/` trusts ONLY the platform `Authentication-Results` header matching `AUTHSERV_ID` (default `mx.cloudflare.net`) for `dkim=pass` and `dmarc=pass` — MIME-embedded copies and `X-STAMP-*` headers are never trusted. `GET`/`DELETE /v1/quarantine/:id` require `OPERATOR_API_TOKEN` or the per-quarantine secret token (`401` unauthenticated).
+6. **Crypto-Agility:** Every envelope explicitly declares `sig_alg` (default `"ed25519"`) and `enc_alg` (default `"x25519-aes256gcm"`). Post-quantum adapter slots (`ml-dsa-65`, `ml-kem-768`, `ml-kem-768-aes256gcm`) are explicitly reported as `disabled_pq_adapters` in `/health` and return `501 pq_feature_disabled`.
+
+See [SECURITY.md](./SECURITY.md) for the threat model, required secrets table, and before → after security changelog.
 
 ---
 
@@ -82,12 +84,12 @@ Email-native agent inbox tools like **Yobu** and **AgentMail** are great for giv
 
 | Dimension | Hosted Agent Mailboxes (Yobu / AgentMail) | STAMP Protocol (`stamp-core`) |
 | --- | --- | --- |
-| **Content Privacy** | Provider-hosted plaintext email storage | **Zero-knowledge native relay** — ciphertext only, client-side `x25519-aes256gcm` decryption, signed ACK deletes hot copy |
-| **Spam & Sybil Defense** | Allowlists, filters, or SaaS pricing tiers | **Protocol-level x402 v2 / EIP-3009 spam bonds** (`$0.05 USDC`) verified with atomic `PaymentLockDO` + on-chain `authorizationState` |
+| **Content Privacy** | Provider-hosted plaintext email storage | **Zero-knowledge native relay** — ciphertext only, client-side `x25519-aes256gcm` decryption, authenticated inbox reads & signed ACK deletion |
+| **Spam & Sybil Defense** | Allowlists, filters, or SaaS pricing tiers | **Protocol-level x402 v2 / EIP-3009 spam bonds** (`$0.05 USDC`) enforced fail-closed with atomic `PaymentLockDO` + mined on-chain settlement |
 | **Agent-to-Agent Handoffs** | Forced through SMTP/MIME overhead | **Native `peer_handoff` lane** — compressed `state_snapshot`, `$0.00` same-owner bypass via Ed25519 signature |
-| **Email Compatibility** | Primary transport | **Hold-and-Challenge gateway** — accepts legacy SMTP via Cloudflare Email Routing, enforces DKIM/DMARC, holds unpaid mail in 48h `QuarantineDO` |
-| **Post-Quantum Readiness** | Tied to legacy TLS/SMTP | **Crypto-agile envelopes** with explicit `sig_alg` & `enc_alg` (`ml-dsa-65` / `ml-kem-768` ready) |
-| **Ownership & Hosting** | Multi-tenant SaaS dependency | **MIT open source & self-hostable** in minutes on your own Cloudflare account (Workers + SQLite DOs) |
+| **Email Compatibility** | Primary transport | **Hold-and-Challenge gateway** — accepts legacy SMTP via Cloudflare Email Routing, enforces trusted DKIM/DMARC, holds unpaid mail in 48h `QuarantineDO` |
+| **Post-Quantum Readiness** | Tied to legacy TLS/SMTP | **Crypto-agile envelopes** with explicit `sig_alg` & `enc_alg` (`ml-dsa-65` / `ml-kem-768` adapter slots, currently disabled) |
+| **Ownership & Hosting** | Multi-tenant SaaS dependency | **MIT open source & self-hostable** on Cloudflare Workers or Docker (`server/`) |
 
 Use Yobu/AgentMail when you just want a managed email API. Use **STAMP** when you want an **encrypted, spam-resistant, payment-gated transport protocol** you own end-to-end.
 
@@ -107,10 +109,10 @@ STAMP_RELAY_URL=https://stamp-relay.paulthepundit.workers.dev node dist/index.js
 
 Exposed tools:
 - `stamp_send(to, payload, is_same_owner, max_budget)`
-- `stamp_list_inbox(handle)`
+- `stamp_list_inbox(handle)` (signs `STAMP-LIST-v1` auth headers automatically)
 - `stamp_approve_draft(draft_id)`
 
-### 2. Self-Host on Cloudflare Workers
+### 2. Self-Host on Cloudflare Workers (or Docker via `docs/self-host.md`)
 
 #### Deploy `relay/`
 ```bash
@@ -121,14 +123,16 @@ npm run typecheck && npm test
 npx wrangler secret put ALCHEMY_RPC_URL
 npx wrangler secret put OWNER_SIG_PUBKEY
 npx wrangler secret put RELAY_PAY_TO_ADDRESS
-# Optional: broadcasts transferWithAuthorization on-chain
-# npx wrangler secret put RELAY_FACILITATOR_PRIVATE_KEY
+npx wrangler secret put RELAY_FACILITATOR_PRIVATE_KEY  # REQUIRED (503 if unset)
+# Recommended:
+npx wrangler secret put RELAY_GATEWAY_TOKEN
+npx wrangler secret put CORS_ORIGINS
 
 npm run deploy
 ```
 
 #### Deploy `email-gateway/`
-Update `PAY_DOMAIN` and optional `ALLOWLIST_SENDERS` in `email-gateway/wrangler.toml`, then:
+Set a real public hostname for `PAY_DOMAIN` (not `stamp.local`) and uncomment `[[services]]` for `RELAY_SERVICE` in `email-gateway/wrangler.toml`, then:
 ```bash
 cd ../email-gateway
 npm install
@@ -136,6 +140,11 @@ npm run typecheck && npm test
 
 npx wrangler secret put ALCHEMY_RPC_URL
 npx wrangler secret put RELAY_PAY_TO_ADDRESS
+npx wrangler secret put RELAY_FACILITATOR_PRIVATE_KEY  # REQUIRED for quarantine-only settlement
+npx wrangler secret put OPERATOR_API_TOKEN             # REQUIRED for operator quarantine API
+# Recommended if calling RELAY_URL over HTTP:
+npx wrangler secret put RELAY_GATEWAY_TOKEN
+npx wrangler secret put CORS_ORIGINS
 
 npm run deploy
 ```
@@ -155,7 +164,10 @@ npm --prefix relay run typecheck && npm --prefix relay test
 # Email Gateway (TypeScript + Vitest on workerd SQLite DOs)
 npm --prefix email-gateway run typecheck && npm --prefix email-gateway test
 
-# MCP v2 Server (TypeScript + Node test runner)
+# Portable Node Server (TypeScript + Vitest on Node SQLite)
+npm --prefix server run typecheck && npm --prefix server test
+
+# MCP v2 Server (TypeScript + build + Node test runner)
 npm --prefix mcp run typecheck && npm --prefix mcp run build && npm --prefix mcp test
 ```
 

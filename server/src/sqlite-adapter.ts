@@ -132,6 +132,7 @@ export class NodeSqliteStorageAdapter implements StorageAdapter {
 
       CREATE TABLE IF NOT EXISTS quarantine_entries (
         envelope_id TEXT PRIMARY KEY,
+        quarantine_token_hash TEXT,
         mail_from TEXT NOT NULL,
         rcpt_to TEXT NOT NULL,
         message_id TEXT,
@@ -154,6 +155,11 @@ export class NodeSqliteStorageAdapter implements StorageAdapter {
         settled_at INTEGER
       );
     `);
+    try {
+      this.db.exec("ALTER TABLE quarantine_entries ADD COLUMN quarantine_token_hash TEXT");
+    } catch {
+      // Column already exists.
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -432,15 +438,16 @@ export class NodeSqliteStorageAdapter implements StorageAdapter {
     const inserted = this.db
       .prepare(
         `INSERT OR IGNORE INTO quarantine_entries (
-          envelope_id, mail_from, rcpt_to, message_id, in_reply_to, references_first,
+          envelope_id, quarantine_token_hash, mail_from, rcpt_to, message_id, in_reply_to, references_first,
           thread_id, subject, text_body, html_body, stamp_envelope_json,
           dkim_pass, dmarc_pass, auth_results_json, untrusted_stamp_hints_json,
           trust_level, payment_status, settlement_tx_hash, received_at, expires_at, settled_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'untrusted_external', 'UNPAID_QUARANTINED', NULL, ?, ?, NULL)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'untrusted_external', 'UNPAID_QUARANTINED', NULL, ?, ?, NULL)
         RETURNING envelope_id`
       )
       .all(
         input.envelope_id,
+        input.quarantine_token_hash ?? null,
         input.mail_from,
         input.rcpt_to,
         input.message_id,
@@ -475,6 +482,7 @@ export class NodeSqliteStorageAdapter implements StorageAdapter {
     }
     return {
       envelope_id: String(row.envelope_id),
+      quarantine_token_hash: (row.quarantine_token_hash as string | null) ?? null,
       mail_from: String(row.mail_from),
       rcpt_to: String(row.rcpt_to),
       message_id: (row.message_id as string | null) ?? null,

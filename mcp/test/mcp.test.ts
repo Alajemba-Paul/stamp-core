@@ -57,6 +57,11 @@ describe("STAMP Protocol v1.0 MCP Server (SDK v2)", () => {
       }
 
       if (url.includes("/v1/inbox/")) {
+        const headers = new Headers(init?.headers);
+        assert.ok(headers.get("x-stamp-timestamp"));
+        assert.equal(headers.get("x-stamp-sig-alg"), "ed25519");
+        assert.equal(headers.get("x-stamp-pubkey"), keys.sigPublicKeyHex);
+        assert.ok((headers.get("x-stamp-signature") ?? "").length >= 128);
         const envelopes = Array.from(relayStore.values());
         return Response.json({ ok: true, count: envelopes.length, envelopes });
       }

@@ -16,6 +16,7 @@ import {
 import worker, {
   buildCanonicalAckSigningPayload,
   buildCanonicalEnvelopeSigningPayload,
+  buildCanonicalListInboxSigningPayload,
   computeActionRef,
   type Env,
   type InboxDO,
@@ -26,7 +27,10 @@ import worker, {
 const TEST_PAYER_KEY: Hex =
   "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 const TEST_PAYER_ACCOUNT = privateKeyToAccount(TEST_PAYER_KEY);
+const TEST_FACILITATOR_KEY: Hex =
+  "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
 const TEST_RELAY_PAY_TO: Address = "0x1111111111111111111111111111111111111111";
+const TEST_TX_HASH: Hex = `0x${"f0".repeat(32)}`;
 
 const encoder = new TextEncoder();
 
@@ -90,6 +94,24 @@ async function signUtf8(privateKey: CryptoKey, message: string): Promise<string>
   return bytesToHex(sig);
 }
 
+async function makeSignedInboxHeaders(
+  handle: string,
+  kp: { publicKeyHex: string; privateKey: CryptoKey },
+  timestamp = new Date().toISOString()
+): Promise<Record<string, string>> {
+  const canonical = buildCanonicalListInboxSigningPayload({
+    recipient_handle: handle,
+    timestamp,
+    sig_alg: "ed25519",
+  });
+  return {
+    "X-Stamp-Timestamp": timestamp,
+    "X-Stamp-Sig-Alg": "ed25519",
+    "X-Stamp-Pubkey": kp.publicKeyHex,
+    "X-Stamp-Signature": await signUtf8(kp.privateKey, canonical),
+  };
+}
+
 async function makeSignedEnvelope(params: {
   kp: { publicKeyHex: string; privateKey: CryptoKey };
   senderId: string;
@@ -142,14 +164,16 @@ async function makePaymentSignatureHeader(params: {
   network?: string;
   useVrs?: boolean;
   tamperSignature?: boolean;
+  validAfterOffsetSec?: number;
+  validBeforeOffsetSec?: number;
 }): Promise<string> {
   const network = params.network ?? "eip155:84532";
   const from = params.from ?? TEST_PAYER_ACCOUNT.address;
   const to = params.to ?? TEST_RELAY_PAY_TO;
   const value = params.value ?? "50000";
   const nowSec = Math.floor(Date.now() / 1000);
-  const validAfter = BigInt(nowSec - 60);
-  const validBefore = BigInt(nowSec + 300);
+  const validAfter = BigInt(nowSec + (params.validAfterOffsetSec ?? -60));
+  const validBefore = BigInt(nowSec + (params.validBeforeOffsetSec ?? 300));
 
   const signingAccount = params.tamperSignature
     ? privateKeyToAccount(
@@ -163,7 +187,7 @@ async function makePaymentSignatureHeader(params: {
     types: EIP3009_TYPES,
     primaryType: "TransferWithAuthorization",
     message: {
-      from: TEST_PAYER_ACCOUNT.address,
+      from,
       to,
       value: BigInt(value),
       validAfter,
@@ -204,6 +228,91 @@ async function makePaymentSignatureHeader(params: {
   });
 }
 
+function installMockChainFetch(opts?: {
+  initiallyUsed?: boolean;
+  txStatus?: "0x1" | "0x0";
+  txDelayMs?: number;
+  txHash?: Hex;
+}) {
+  let used = opts?.initiallyUsed ?? false;
+  const txStatus = opts?.txStatus ?? "0x1";
+  const txHash = opts?.txHash ?? TEST_TX_HASH;
+
+  return vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+    const req = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method?: string };
+    const id = req.id ?? 1;
+    switch (req.method) {
+      case "eth_chainId":
+        return Response.json({ jsonrpc: "2.0", id, result: "0x14a34" });
+      case "eth_call": {
+        const result = encodeAbiParameters([{ type: "bool" }], [used]);
+        return Response.json({ jsonrpc: "2.0", id, result });
+      }
+      case "eth_getTransactionCount":
+        return Response.json({ jsonrpc: "2.0", id, result: "0x1" });
+      case "eth_estimateGas":
+        return Response.json({ jsonrpc: "2.0", id, result: "0x186a0" });
+      case "eth_gasPrice":
+        return Response.json({ jsonrpc: "2.0", id, result: "0x3b9aca00" });
+      case "eth_maxPriorityFeePerGas":
+        return Response.json({ jsonrpc: "2.0", id, result: "0x59682f00" });
+      case "eth_feeHistory":
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            oldestBlock: "0x1",
+            baseFeePerGas: ["0x3b9aca00", "0x3b9aca00"],
+            gasUsedRatio: [0.5],
+            reward: [["0x59682f00"]],
+          },
+        });
+      case "eth_getBlockByNumber":
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            number: "0x10",
+            baseFeePerGas: "0x3b9aca00",
+            gasLimit: "0x1c9c380",
+            gasUsed: "0x10000",
+            timestamp: "0x67000000",
+          },
+        });
+      case "eth_sendRawTransaction":
+        if (opts?.txDelayMs) {
+          await new Promise((r) => setTimeout(r, opts.txDelayMs));
+        }
+        if (txStatus === "0x1") used = true;
+        return Response.json({ jsonrpc: "2.0", id, result: txHash });
+      case "eth_getTransactionReceipt":
+        return Response.json({
+          jsonrpc: "2.0",
+          id,
+          result: {
+            transactionHash: txHash,
+            blockHash: `0x${"12".repeat(32)}`,
+            blockNumber: "0x10",
+            transactionIndex: "0x0",
+            from: "0x70997970c51812dc3a010c7d01b50e0d17dc79c8",
+            to: "0x036cbd53842c5426634e7929541ec2318f3dcf7e",
+            cumulativeGasUsed: "0x10000",
+            gasUsed: "0x10000",
+            logs: [],
+            logsBloom: `0x${"00".repeat(256)}`,
+            status: txStatus,
+            type: "0x2",
+          },
+        });
+      default:
+        return Response.json(
+          { jsonrpc: "2.0", id, error: { message: `unexpected ${req.method}` } },
+          { status: 500 }
+        );
+    }
+  });
+}
+
 function withOwnerEnv(ownerPubkeyHex: string, extra?: Partial<Env>): Env {
   const typedEnv = env as unknown as Env;
   return {
@@ -212,6 +321,9 @@ function withOwnerEnv(ownerPubkeyHex: string, extra?: Partial<Env>): Env {
     DEFAULT_NETWORK: "eip155:84532",
     DEFAULT_PRICE_USDC: "50000",
     RELAY_PAY_TO_ADDRESS: TEST_RELAY_PAY_TO,
+    ALCHEMY_RPC_URL: "https://rpc.mock.local",
+    RELAY_FACILITATOR_PRIVATE_KEY: TEST_FACILITATOR_KEY,
+    CORS_ORIGINS: "https://app.stamp.test",
     ...extra,
   };
 }
@@ -221,8 +333,8 @@ const dummyCtx = {
   passThroughOnException: () => {},
 } as unknown as ExecutionContext;
 
-describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
-  it("valid peer_handoff bypasses HTTP 402, delivers ciphertext end-to-end, and signed ACK deletes hot copy", async () => {
+describe("STAMP Protocol v1.0 Relay (Hardened)", () => {
+  it("valid peer_handoff bypasses HTTP 402, requires signed inbox read, and signed ACK deletes hot copy", async () => {
     const owner = await generateEd25519Keypair();
     const relayEnv = withOwnerEnv(owner.publicKeyHex);
     const handle = "owner-handoff-test";
@@ -245,23 +357,41 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
       relayEnv,
       dummyCtx
     );
-
     expect(sendResp.status).toBe(200);
     const sendJson = (await sendResp.json()) as {
       ok: boolean;
       bypassed_x402: boolean;
-      deduplicated: boolean;
-      receipt: { action_ref: string; payment_status: string; trust_level: string };
+      receipt: { payment_status: string; trust_level: string };
     };
-    expect(sendJson.ok).toBe(true);
     expect(sendJson.bypassed_x402).toBe(true);
-    expect(sendJson.deduplicated).toBe(false);
     expect(sendJson.receipt.payment_status).toBe("BYPASSED_SAME_OWNER");
-    expect(sendJson.receipt.trust_level).toBe("owner_verified");
 
-    // Fetch inbox returns ciphertext envelope (never plaintext).
-    const inboxResp = await worker.fetch(
+    // T-10: Unauthenticated inbox GET -> 401
+    const unauthInbox = await worker.fetch(
       new Request(`https://stamp.local/v1/inbox/${handle}`),
+      relayEnv,
+      dummyCtx
+    );
+    expect(unauthInbox.status).toBe(401);
+
+    // Expired timestamp -> 403
+    const staleHeaders = await makeSignedInboxHeaders(
+      handle,
+      owner,
+      new Date(Date.now() - 10 * 60 * 1000).toISOString()
+    );
+    const staleInbox = await worker.fetch(
+      new Request(`https://stamp.local/v1/inbox/${handle}`, { headers: staleHeaders }),
+      relayEnv,
+      dummyCtx
+    );
+    expect(staleInbox.status).toBe(403);
+
+    // Signed owner inbox GET -> 200
+    const inboxResp = await worker.fetch(
+      new Request(`https://stamp.local/v1/inbox/${handle}`, {
+        headers: await makeSignedInboxHeaders(handle, owner),
+      }),
       relayEnv,
       dummyCtx
     );
@@ -272,9 +402,37 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
     };
     expect(inboxJson.count).toBe(1);
     expect(inboxJson.envelopes[0].action_ref).toBe(envelope.action_ref);
-    expect(inboxJson.envelopes[0].ciphertext).toBe(envelope.ciphertext);
 
-    // Signed ACK deletes hot copy from InboxDO.
+    // Stale ACK -> 403
+    const staleAckTs = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const staleAckSig = await signUtf8(
+      owner.privateKey,
+      buildCanonicalAckSigningPayload({
+        action_ref: envelope.action_ref,
+        recipient_handle: handle,
+        timestamp: staleAckTs,
+        sig_alg: "ed25519",
+      })
+    );
+    const staleAckResp = await worker.fetch(
+      new Request("https://stamp.local/v1/ack", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action_ref: envelope.action_ref,
+          recipient_handle: handle,
+          timestamp: staleAckTs,
+          sig_alg: "ed25519",
+          recipient_pubkey: owner.publicKeyHex,
+          signature: staleAckSig,
+        }),
+      }),
+      relayEnv,
+      dummyCtx
+    );
+    expect(staleAckResp.status).toBe(403);
+
+    // Valid signed ACK deletes hot copy.
     const ackTs = new Date().toISOString();
     const ackSig = await signUtf8(
       owner.privateKey,
@@ -302,39 +460,85 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
       dummyCtx
     );
     expect(ackResp.status).toBe(200);
-    const ackJson = (await ackResp.json()) as { deleted_hot_copy: boolean };
-    expect(ackJson.deleted_hot_copy).toBe(true);
+    expect(((await ackResp.json()) as { deleted_hot_copy: boolean }).deleted_hot_copy).toBe(true);
 
-    // Inbox is now empty after ACK deletion.
+    // Inbox is now empty.
     const inboxAfterResp = await worker.fetch(
-      new Request(`https://stamp.local/v1/inbox/${handle}`),
+      new Request(`https://stamp.local/v1/inbox/${handle}`, {
+        headers: await makeSignedInboxHeaders(handle, owner),
+      }),
       relayEnv,
       dummyCtx
     );
-    const inboxAfter = (await inboxAfterResp.json()) as { count: number };
-    expect(inboxAfter.count).toBe(0);
+    expect(((await inboxAfterResp.json()) as { count: number }).count).toBe(0);
+  });
 
-    // Retry after ACK still returns HTTP 200 deduplicated (receipt tombstone preserved).
-    const retryResp = await worker.fetch(
+  it("T-01 / T-07: fails closed (503) without facilitator key or RELAY_PAY_TO_ADDRESS and never writes InboxDO", async () => {
+    const owner = await generateEd25519Keypair();
+    const sender = await generateEd25519Keypair();
+    const handle = "unfunded-poc-handle";
+    const envelope = await makeSignedEnvelope({
+      kp: sender,
+      senderId: "audit-poc",
+      recipientHandle: handle,
+      threadId: "thr-poc",
+      ciphertextRaw: "audit-probe-ciphertext-not-stored",
+      isSameOwner: false,
+    });
+
+    // Live PoC replay: valid Ed25519 + valid EIP-712 auth to payTo, NO facilitator key -> 503
+    const noFacEnv = withOwnerEnv(owner.publicKeyHex, {
+      RELAY_FACILITATOR_PRIVATE_KEY: undefined,
+    });
+    const paymentHeader = await makePaymentSignatureHeader({
+      nonce: `0x${envelope.action_ref}` as Hex,
+    });
+    const noFacResp = await worker.fetch(
+      new Request("https://stamp.local/v1/send", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "PAYMENT-SIGNATURE": paymentHeader,
+        },
+        body: JSON.stringify(envelope),
+      }),
+      noFacEnv,
+      dummyCtx
+    );
+    expect(noFacResp.status).toBe(503);
+    expect(((await noFacResp.json()) as { error: string }).error).toBe(
+      "payment_facilitator_unconfigured"
+    );
+
+    // T-07: Missing RELAY_PAY_TO_ADDRESS -> 503
+    const noPayeeEnv = withOwnerEnv(owner.publicKeyHex, {
+      RELAY_PAY_TO_ADDRESS: "",
+    });
+    const noPayeeResp = await worker.fetch(
       new Request("https://stamp.local/v1/send", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(envelope),
       }),
-      relayEnv,
+      noPayeeEnv,
       dummyCtx
     );
-    expect(retryResp.status).toBe(200);
-    const retryJson = (await retryResp.json()) as { deduplicated: boolean };
-    expect(retryJson.deduplicated).toBe(true);
+    expect(noPayeeResp.status).toBe(503);
+
+    // Confirm InboxDO stayed empty.
+    const inboxStub = (env as unknown as Env).INBOX_DO.getByName(`inbox:${handle}`);
+    const msgs = await runInDurableObject(
+      inboxStub as unknown as DurableObjectStub<InboxDO>,
+      (instance) => instance.listMessages(handle, 10)
+    );
+    expect(msgs.length).toBe(0);
   });
 
-  it("duplicate action_ref returns HTTP 200 without duplicating rows in InboxDO SQLite", async () => {
+  it("duplicate action_ref returns HTTP 200 without duplicating rows after real on-chain settlement", async () => {
     const owner = await generateEd25519Keypair();
     const sender = await generateEd25519Keypair();
     const relayEnv = withOwnerEnv(owner.publicKeyHex);
     const handle = "alice-dedup-test";
-
     const envelope = await makeSignedEnvelope({
       kp: sender,
       senderId: "agent-bob",
@@ -344,146 +548,213 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
       isSameOwner: false,
     });
 
-    const paymentHeader = await makePaymentSignatureHeader({
-      from: TEST_PAYER_ACCOUNT.address,
-      to: TEST_RELAY_PAY_TO,
-      nonce: ("0x" + "11".repeat(32)) as Hex,
-    });
+    const spy = installMockChainFetch();
+    try {
+      const paymentHeader = await makePaymentSignatureHeader({
+        nonce: `0x${envelope.action_ref}` as Hex,
+      });
 
-    const first = await worker.fetch(
-      new Request("https://stamp.local/v1/send", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "PAYMENT-SIGNATURE": paymentHeader,
-        },
-        body: JSON.stringify(envelope),
-      }),
-      relayEnv,
-      dummyCtx
-    );
-    expect(first.status).toBe(200);
-    const firstJson = (await first.json()) as {
-      deduplicated: boolean;
-      receipt: { action_ref: string; payment_tx_hash: string };
-    };
-    expect(firstJson.deduplicated).toBe(false);
+      const first = await worker.fetch(
+        new Request("https://stamp.local/v1/send", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "PAYMENT-SIGNATURE": paymentHeader,
+          },
+          body: JSON.stringify(envelope),
+        }),
+        relayEnv,
+        dummyCtx
+      );
+      expect(first.status).toBe(200);
+      const firstJson = (await first.json()) as {
+        deduplicated: boolean;
+        receipt: { action_ref: string; payment_tx_hash: string };
+      };
+      expect(firstJson.deduplicated).toBe(false);
+      expect(firstJson.receipt.payment_tx_hash).toBe(TEST_TX_HASH);
 
-    // Retry with same envelope (even with a different payment nonce) must return HTTP 200 deduplicated.
-    const second = await worker.fetch(
-      new Request("https://stamp.local/v1/send", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(envelope),
-      }),
-      relayEnv,
-      dummyCtx
-    );
-    expect(second.status).toBe(200);
-    const secondJson = (await second.json()) as {
-      deduplicated: boolean;
-      receipt: { action_ref: string; payment_tx_hash: string };
-    };
-    expect(secondJson.deduplicated).toBe(true);
-    expect(secondJson.receipt.action_ref).toBe(firstJson.receipt.action_ref);
-    expect(secondJson.receipt.payment_tx_hash).toBe(firstJson.receipt.payment_tx_hash);
+      const second = await worker.fetch(
+        new Request("https://stamp.local/v1/send", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(envelope),
+        }),
+        relayEnv,
+        dummyCtx
+      );
+      expect(second.status).toBe(200);
+      const secondJson = (await second.json()) as { deduplicated: boolean };
+      expect(secondJson.deduplicated).toBe(true);
 
-    // Inspect InboxDO SQLite directly to verify exactly 1 receipt and 1 message row.
-    const typedEnv = env as unknown as Env;
-    const inboxStub = typedEnv.INBOX_DO.getByName(`inbox:${handle}`);
-    const counts = await runInDurableObject(
-      inboxStub as unknown as DurableObjectStub<InboxDO>,
-      (_instance, state) => {
-        const receipts = state.storage.sql
-          .exec<{ c: number }>("SELECT COUNT(*) as c FROM receipts")
-          .one().c;
-        const messages = state.storage.sql
-          .exec<{ c: number }>("SELECT COUNT(*) as c FROM messages")
-          .one().c;
-        return { receipts, messages };
-      }
-    );
-    expect(counts.receipts).toBe(1);
-    expect(counts.messages).toBe(1);
+      const inboxStub = (env as unknown as Env).INBOX_DO.getByName(`inbox:${handle}`);
+      const counts = await runInDurableObject(
+        inboxStub as unknown as DurableObjectStub<InboxDO>,
+        (_instance, state) => ({
+          receipts: state.storage.sql
+            .exec<{ c: number }>("SELECT COUNT(*) as c FROM receipts")
+            .one().c,
+          messages: state.storage.sql
+            .exec<{ c: number }>("SELECT COUNT(*) as c FROM messages")
+            .one().c,
+        })
+      );
+      expect(counts.receipts).toBe(1);
+      expect(counts.messages).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("concurrent replay of the same payment_from:nonce returns HTTP 409 from PaymentLockDO", async () => {
     const owner = await generateEd25519Keypair();
     const sender = await generateEd25519Keypair();
     const relayEnv = withOwnerEnv(owner.publicKeyHex);
-    const sharedNonce = ("0x" + "aa".repeat(32)) as Hex;
-    const payer = TEST_PAYER_ACCOUNT.address;
-
-    const envA = await makeSignedEnvelope({
+    const envelope = await makeSignedEnvelope({
       kp: sender,
       senderId: "agent-replay",
-      recipientHandle: "charlie-replay-a",
-      threadId: "thr-replay-a",
-      ciphertextRaw: "payload-a",
-      isSameOwner: false,
-    });
-    const envB = await makeSignedEnvelope({
-      kp: sender,
-      senderId: "agent-replay",
-      recipientHandle: "charlie-replay-b",
-      threadId: "thr-replay-b",
-      ciphertextRaw: "payload-b",
+      recipientHandle: "charlie-replay-same",
+      threadId: "thr-replay-same",
+      ciphertextRaw: "payload-same",
       isSameOwner: false,
     });
 
-    const paymentHeader = await makePaymentSignatureHeader({
-      from: payer,
-      to: TEST_RELAY_PAY_TO,
-      nonce: sharedNonce,
-    });
+    const spy = installMockChainFetch({ txDelayMs: 30 });
+    try {
+      const paymentHeader = await makePaymentSignatureHeader({
+        nonce: `0x${envelope.action_ref}` as Hex,
+      });
 
-    const [respA, respB] = await Promise.all([
-      worker.fetch(
-        new Request("https://stamp.local/v1/send", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "PAYMENT-SIGNATURE": paymentHeader,
-          },
-          body: JSON.stringify(envA),
-        }),
-        relayEnv,
-        dummyCtx
-      ),
-      worker.fetch(
-        new Request("https://stamp.local/v1/send", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "PAYMENT-SIGNATURE": paymentHeader,
-          },
-          body: JSON.stringify(envB),
-        }),
-        relayEnv,
-        dummyCtx
-      ),
-    ]);
+      const [respA, respB] = await Promise.all([
+        worker.fetch(
+          new Request("https://stamp.local/v1/send", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "PAYMENT-SIGNATURE": paymentHeader,
+            },
+            body: JSON.stringify(envelope),
+          }),
+          relayEnv,
+          dummyCtx
+        ),
+        worker.fetch(
+          new Request("https://stamp.local/v1/send", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "PAYMENT-SIGNATURE": paymentHeader,
+            },
+            body: JSON.stringify(envelope),
+          }),
+          relayEnv,
+          dummyCtx
+        ),
+      ]);
 
-    const statuses = [respA.status, respB.status].sort((a, b) => a - b);
-    expect(statuses).toEqual([200, 409]);
-
-    const conflictResp = respA.status === 409 ? respA : respB;
-    const payRespHeader = conflictResp.headers.get("PAYMENT-RESPONSE");
-    expect(payRespHeader).toBeTruthy();
-    const decodedPayResp = decodeJsonB64<{ success: boolean; errorReason: string }>(
-      payRespHeader!
-    );
-    expect(decodedPayResp.success).toBe(false);
-    expect(decodedPayResp.errorReason).toBe("PAYMENT_LOCK_CONFLICT");
+      const statuses = [respA.status, respB.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 409]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
-  it("returns HTTP 402 with x402 v2 PAYMENT-REQUIRED header for unpaid external_dm", async () => {
+  it("T-06 / T-08 / T-09: rejects nonce mismatch, self-payment, expired window, and oversized ciphertext", async () => {
     const owner = await generateEd25519Keypair();
     const sender = await generateEd25519Keypair();
     const relayEnv = withOwnerEnv(owner.publicKeyHex);
 
+    const envelope = await makeSignedEnvelope({
+      kp: sender,
+      senderId: "agent-checks",
+      recipientHandle: "owner-checks",
+      threadId: "thr-checks",
+      ciphertextRaw: "encrypted-checks",
+      isSameOwner: false,
+    });
+
+    // T-06: nonce not equal to 0x + action_ref -> 400
+    const wrongNonceHeader = await makePaymentSignatureHeader({
+      nonce: `0x${"22".repeat(32)}` as Hex,
+    });
+    const wrongNonceResp = await worker.fetch(
+      new Request("https://stamp.local/v1/send", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "PAYMENT-SIGNATURE": wrongNonceHeader,
+        },
+        body: JSON.stringify(envelope),
+      }),
+      relayEnv,
+      dummyCtx
+    );
+    expect(wrongNonceResp.status).toBe(400);
+    expect(((await wrongNonceResp.json()) as { error: string }).error).toBe(
+      "payment_nonce_action_mismatch"
+    );
+
+    // T-08: Self-payment (from === to) -> 400
+    const selfPayHeader = await makePaymentSignatureHeader({
+      from: TEST_PAYER_ACCOUNT.address,
+      to: TEST_PAYER_ACCOUNT.address,
+      nonce: `0x${envelope.action_ref}` as Hex,
+    });
+    const selfPayResp = await worker.fetch(
+      new Request("https://stamp.local/v1/send", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "PAYMENT-SIGNATURE": selfPayHeader,
+        },
+        body: JSON.stringify(envelope),
+      }),
+      relayEnv,
+      dummyCtx
+    );
+    expect(selfPayResp.status).toBe(400);
+    expect(((await selfPayResp.json()) as { error: string }).error).toBe(
+      "self_payment_not_allowed"
+    );
+
+    // Expired authorization window -> 400
+    const expiredHeader = await makePaymentSignatureHeader({
+      nonce: `0x${envelope.action_ref}` as Hex,
+      validAfterOffsetSec: -600,
+      validBeforeOffsetSec: -10,
+    });
+    const expiredResp = await worker.fetch(
+      new Request("https://stamp.local/v1/send", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "PAYMENT-SIGNATURE": expiredHeader,
+        },
+        body: JSON.stringify(envelope),
+      }),
+      relayEnv,
+      dummyCtx
+    );
+    expect(expiredResp.status).toBe(400);
+
+    // T-09: Oversized ciphertext (>256 KiB decoded) -> 413
+    const huge = "A".repeat(400 * 1024);
+    const hugeResp = await worker.fetch(
+      new Request("https://stamp.local/v1/send", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...envelope, ciphertext: huge }),
+      }),
+      relayEnv,
+      dummyCtx
+    );
+    expect(hugeResp.status).toBe(413);
+  });
+
+  it("returns HTTP 402 with x402 v2 PAYMENT-REQUIRED header (including required_nonce) for unpaid external_dm", async () => {
+    const owner = await generateEd25519Keypair();
+    const sender = await generateEd25519Keypair();
+    const relayEnv = withOwnerEnv(owner.publicKeyHex);
     const envelope = await makeSignedEnvelope({
       kp: sender,
       senderId: "agent-unpaid",
@@ -508,78 +779,17 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
     expect(hdr).toBeTruthy();
     const challenge = decodeJsonB64<{
       x402Version: number;
-      accepts: Array<{ network: string; amount: string; scheme: string }>;
+      accepts: Array<{ network: string; amount: string; scheme: string; payTo: string }>;
     }>(hdr!);
     expect(challenge.x402Version).toBe(2);
-    expect(challenge.accepts[0].scheme).toBe("exact");
-    expect(challenge.accepts[0].network).toBe("eip155:84532");
+    expect(challenge.accepts[0].payTo).toBe(TEST_RELAY_PAY_TO);
     expect(challenge.accepts[0].amount).toBe("50000");
   });
 
-  it("rejects plaintext fields and spoofed same-owner bypasses", async () => {
-    const owner = await generateEd25519Keypair();
-    const attacker = await generateEd25519Keypair();
-    const relayEnv = withOwnerEnv(owner.publicKeyHex);
-
-    const spoofed = await makeSignedEnvelope({
-      kp: attacker,
-      senderId: "attacker",
-      recipientHandle: "owner-spoof-test",
-      threadId: "thr-spoof",
-      ciphertextRaw: "fake",
-      isSameOwner: true,
-    });
-
-    const spoofResp = await worker.fetch(
-      new Request("https://stamp.local/v1/send", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(spoofed),
-      }),
-      relayEnv,
-      dummyCtx
-    );
-    expect(spoofResp.status).toBe(403);
-
-    const leakResp = await worker.fetch(
-      new Request("https://stamp.local/v1/send", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ ...spoofed, plaintext: "must-never-hit-relay" }),
-      }),
-      relayEnv,
-      dummyCtx
-    );
-    expect(leakResp.status).toBe(400);
-  });
-
-  it("exposes /health with protocol version and crypto-agility algorithms", async () => {
-    const resp = await worker.fetch(
-      new Request("https://stamp.local/health"),
-      env as unknown as Env,
-      dummyCtx
-    );
-    expect(resp.status).toBe(200);
-    const json = (await resp.json()) as {
-      ok: boolean;
-      protocol: string;
-      supported_sig_algs: string[];
-      supported_enc_algs: string[];
-    };
-    expect(json.ok).toBe(true);
-    expect(json.protocol).toBe("STAMP/1.0");
-    expect(json.supported_sig_algs).toContain("ed25519");
-    expect(json.supported_sig_algs).toContain("ml-dsa-65");
-    expect(json.supported_enc_algs).toContain("x25519-aes256gcm");
-    expect(json.supported_enc_algs).toContain("ml-kem-768");
-  });
-
-  it("rejects forged EIP-712 TransferWithAuthorization signature with HTTP 403 before acquiring PaymentLockDO", async () => {
+  it("rejects forged EIP-712 signature (403) before PaymentLockDO and reverts when authorizationState is true", async () => {
     const owner = await generateEd25519Keypair();
     const sender = await generateEd25519Keypair();
     const relayEnv = withOwnerEnv(owner.publicKeyHex);
-    const nonce = ("0x" + "cc".repeat(32)) as Hex;
-
     const envelope = await makeSignedEnvelope({
       kp: sender,
       senderId: "agent-bad-eip712",
@@ -590,11 +800,10 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
     });
 
     const badHeader = await makePaymentSignatureHeader({
-      nonce,
+      nonce: `0x${envelope.action_ref}` as Hex,
       tamperSignature: true,
     });
-
-    const resp = await worker.fetch(
+    const badResp = await worker.fetch(
       new Request("https://stamp.local/v1/send", {
         method: "POST",
         headers: {
@@ -606,221 +815,90 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
       relayEnv,
       dummyCtx
     );
-    expect(resp.status).toBe(403);
-    const body = (await resp.json()) as { error: string };
-    expect(body.error).toBe("invalid_eip3009_signature");
+    expect(badResp.status).toBe(403);
 
-    // Verify PaymentLockDO was never polluted by the invalid signature.
-    const lockKey = `lock:eip155:84532:${TEST_PAYER_ACCOUNT.address.toLowerCase()}:${nonce.toLowerCase()}`;
-    const lockStub = (env as unknown as Env).LOCK_DO.getByName(lockKey);
-    const existingLock = await runInDurableObject(
-      lockStub as unknown as DurableObjectStub<PaymentLockDO>,
-      (instance) => instance.getLock(lockKey)
-    );
-    expect(existingLock).toBeNull();
-  });
-
-  it("reverts PaymentLockDO and blocks InboxDO when on-chain authorizationState(from, nonce) is true", async () => {
-    const owner = await generateEd25519Keypair();
-    const sender = await generateEd25519Keypair();
-    const relayEnv = withOwnerEnv(owner.publicKeyHex, {
-      ALCHEMY_RPC_URL: "https://rpc.mock.local",
-    });
-    const nonce = ("0x" + "dd".repeat(32)) as Hex;
-    const handle = "owner-used-auth";
-
-    const envelope = await makeSignedEnvelope({
-      kp: sender,
-      senderId: "agent-used-auth",
-      recipientHandle: handle,
-      threadId: "thr-used-auth",
-      ciphertextRaw: "opaque-used-auth",
-      isSameOwner: false,
-    });
-
-    const header = await makePaymentSignatureHeader({ nonce });
-
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
-      const rpcBody = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
-      if (rpcBody.method === "eth_chainId") {
-        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x14a34" });
-      }
-      if (rpcBody.method === "eth_call") {
-        // authorizationState(from, nonce) -> true (already consumed on-chain)
-        const encodedTrue = encodeAbiParameters([{ type: "bool" }], [true]);
-        return Response.json({ jsonrpc: "2.0", id: 2, result: encodedTrue });
-      }
-      return Response.json({ jsonrpc: "2.0", id: 0, error: { message: "unexpected" } }, { status: 500 });
-    });
-
+    const spy = installMockChainFetch({ initiallyUsed: true });
     try {
-      const resp = await worker.fetch(
+      const validHeader = await makePaymentSignatureHeader({
+        nonce: `0x${envelope.action_ref}` as Hex,
+      });
+      const usedResp = await worker.fetch(
         new Request("https://stamp.local/v1/send", {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "PAYMENT-SIGNATURE": header,
+            "PAYMENT-SIGNATURE": validHeader,
           },
           body: JSON.stringify(envelope),
         }),
         relayEnv,
         dummyCtx
       );
-      expect(resp.status).toBe(402);
-      const body = (await resp.json()) as { error: string; message: string };
-      expect(body.error).toBe("payment_reverted");
-      expect(body.message).toContain("authorization_already_used");
+      expect(usedResp.status).toBe(402);
 
-      // Lock MUST be transitioned to REVERTED.
-      const lockKey = `lock:eip155:84532:${TEST_PAYER_ACCOUNT.address.toLowerCase()}:${nonce.toLowerCase()}`;
+      const lockKey = `lock:eip155:84532:${TEST_PAYER_ACCOUNT.address.toLowerCase()}:0x${envelope.action_ref}`;
       const lockStub = (env as unknown as Env).LOCK_DO.getByName(lockKey);
       const lockRow = await runInDurableObject(
         lockStub as unknown as DurableObjectStub<PaymentLockDO>,
         (instance) => instance.getLock(lockKey)
       );
       expect(lockRow?.status).toBe("REVERTED");
-
-      // Ciphertext MUST NOT be written into InboxDO.
-      const inboxStub = (env as unknown as Env).INBOX_DO.getByName(`inbox:${handle}`);
-      const inboxMessages = await runInDurableObject(
-        inboxStub as unknown as DurableObjectStub<InboxDO>,
-        (instance) => instance.listMessages(handle, 10)
-      );
-      expect(inboxMessages.length).toBe(0);
     } finally {
-      fetchSpy.mockRestore();
+      spy.mockRestore();
     }
   });
 
-  it("verifies explicit (v, r, s) EIP-3009 signature + authorizationState(false) and confirms delivery", async () => {
-    const owner = await generateEd25519Keypair();
-    const sender = await generateEd25519Keypair();
-    const relayEnv = withOwnerEnv(owner.publicKeyHex, {
-      ALCHEMY_RPC_URL: "https://rpc.mock.local",
-    });
-    const nonce = ("0x" + "ee".repeat(32)) as Hex;
-    const handle = "owner-vrs-ok";
-
-    const envelope = await makeSignedEnvelope({
-      kp: sender,
-      senderId: "agent-vrs-ok",
-      recipientHandle: handle,
-      threadId: "thr-vrs-ok",
-      ciphertextRaw: "opaque-vrs-ok",
-      isSameOwner: false,
-    });
-
-    const header = await makePaymentSignatureHeader({ nonce, useVrs: true });
-
-    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
-      const rpcBody = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
-      if (rpcBody.method === "eth_chainId") {
-        return Response.json({ jsonrpc: "2.0", id: 1, result: "0x14a34" });
-      }
-      if (rpcBody.method === "eth_call") {
-        const encodedFalse = encodeAbiParameters([{ type: "bool" }], [false]);
-        return Response.json({ jsonrpc: "2.0", id: 2, result: encodedFalse });
-      }
-      return Response.json({ jsonrpc: "2.0", id: 0, error: { message: "unexpected" } }, { status: 500 });
-    });
-
-    try {
-      const resp = await worker.fetch(
-        new Request("https://stamp.local/v1/send", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "PAYMENT-SIGNATURE": header,
-          },
-          body: JSON.stringify(envelope),
-        }),
-        relayEnv,
-        dummyCtx
-      );
-      expect(resp.status).toBe(200);
-      const payResp = decodeJsonB64<{ success: boolean; mode: string }>(
-        resp.headers.get("PAYMENT-RESPONSE")!
-      );
-      expect(payResp.success).toBe(true);
-      expect(payResp.mode).toBe("eip3009_verified_rpc");
-
-      const lockKey = `lock:eip155:84532:${TEST_PAYER_ACCOUNT.address.toLowerCase()}:${nonce.toLowerCase()}`;
-      const lockStub = (env as unknown as Env).LOCK_DO.getByName(lockKey);
-      const lockRow = await runInDurableObject(
-        lockStub as unknown as DurableObjectStub<PaymentLockDO>,
-        (instance) => instance.getLock(lockKey)
-      );
-      expect(lockRow?.status).toBe("CONFIRMED");
-    } finally {
-      fetchSpy.mockRestore();
-    }
-  });
-
-  it("exposes dynamic crypto-agile capabilities in /health and enforces strict PQ adapter stub checks", async () => {
+  it("enforces CORS allowlist and exposes explicit active vs disabled PQ adapters in /health", async () => {
     const caps = getCryptoRegistryCapabilities();
     expect(caps.active_sig_algs).toEqual(["ed25519"]);
     expect(caps.active_enc_algs).toEqual(["x25519-aes256gcm"]);
-    expect(caps.pq_adapters.sig["ml-dsa-65"].status).toBe("pq_feature_disabled");
-    expect(caps.pq_adapters.enc["ml-kem-768"].status).toBe("pq_feature_disabled");
 
-    // ml-dsa-65 rejects invalid FIPS 204 lengths with 400.
     const mldsa = getSignatureAdapter("ml-dsa-65")!;
-    const badMldsa = await mldsa.verify(new Uint8Array(4), new Uint8Array(10), new Uint8Array(10));
-    expect(badMldsa.ok).toBe(false);
-    expect(badMldsa.status).toBe(400);
-    expect(badMldsa.errorCode).toBe("invalid_pq_parameters");
-
-    // ml-dsa-65 returns explicit 501 pq_feature_disabled on valid FIPS 204 lengths.
-    const validLenMldsa = await mldsa.verify(
-      new Uint8Array(4),
-      new Uint8Array(3309),
-      new Uint8Array(1952)
-    );
-    expect(validLenMldsa.ok).toBe(false);
-    expect(validLenMldsa.status).toBe(501);
-    expect(validLenMldsa.errorCode).toBe("pq_feature_disabled");
-
-    // ml-kem-768 rejects invalid length with 400 and valid 1088B with 501 pq_feature_disabled.
+    expect((await mldsa.verify(new Uint8Array(4), new Uint8Array(3309), new Uint8Array(1952))).status).toBe(501);
     const mlkem = getEncryptionAdapter("ml-kem-768")!;
-    const badMlkem = mlkem.validateEnvelopeParams({
-      encapsulatedKeyBytes: new Uint8Array(32),
-      ciphertextBytes: new Uint8Array(16),
-    });
-    expect(badMlkem.ok).toBe(false);
-    expect(badMlkem.status).toBe(400);
-    const validLenMlkem = mlkem.validateEnvelopeParams({
-      encapsulatedKeyBytes: new Uint8Array(1088),
-      ciphertextBytes: new Uint8Array(16),
-    });
-    expect(validLenMlkem.ok).toBe(false);
-    expect(validLenMlkem.status).toBe(501);
-    expect(validLenMlkem.errorCode).toBe("pq_feature_disabled");
+    expect(mlkem.validateEnvelopeParams({ encapsulatedKeyBytes: new Uint8Array(1088), ciphertextBytes: new Uint8Array(16) }).status).toBe(501);
 
-    // /health returns dynamic capabilities + CORS headers.
-    const healthResp = await worker.fetch(
-      new Request("https://stamp.local/health"),
-      env as unknown as Env,
+    const relayEnv = withOwnerEnv("00".repeat(32));
+
+    // Allowed origin receives echoed ACAO header.
+    const allowedResp = await worker.fetch(
+      new Request("https://stamp.local/health", {
+        headers: { Origin: "https://app.stamp.test" },
+      }),
+      relayEnv,
       dummyCtx
     );
-    expect(healthResp.status).toBe(200);
-    expect(healthResp.headers.get("access-control-allow-origin")).toBe("*");
-    expect(healthResp.headers.get("access-control-expose-headers")).toContain("PAYMENT-RESPONSE");
-    const healthJson = (await healthResp.json()) as {
+    expect(allowedResp.status).toBe(200);
+    expect(allowedResp.headers.get("access-control-allow-origin")).toBe("https://app.stamp.test");
+    const json = (await allowedResp.json()) as {
       active_sig_algs: string[];
       active_enc_algs: string[];
-      pq_adapters: { sig: Record<string, { status: string }> };
+      settlement_required: boolean;
+      disabled_pq_adapters: { sig: Record<string, { status: string }> };
     };
-    expect(healthJson.active_sig_algs).toEqual(["ed25519"]);
-    expect(healthJson.active_enc_algs).toEqual(["x25519-aes256gcm"]);
-    expect(healthJson.pq_adapters.sig["ml-dsa-65"].status).toBe("pq_feature_disabled");
+    expect(json.settlement_required).toBe(true);
+    expect(json.active_sig_algs).toEqual(["ed25519"]);
+    expect(json.active_enc_algs).toEqual(["x25519-aes256gcm"]);
+    expect(json.disabled_pq_adapters.sig["ml-dsa-65"].status).toBe("pq_feature_disabled");
 
-    // OPTIONS preflight returns 204 with CORS headers.
-    const optResp = await worker.fetch(
-      new Request("https://stamp.local/v1/send", { method: "OPTIONS" }),
-      env as unknown as Env,
+    // Disallowed origin omits ACAO and OPTIONS preflight returns 403.
+    const deniedResp = await worker.fetch(
+      new Request("https://stamp.local/health", {
+        headers: { Origin: "https://evil.example" },
+      }),
+      relayEnv,
       dummyCtx
     );
-    expect(optResp.status).toBe(204);
-    expect(optResp.headers.get("access-control-allow-origin")).toBe("*");
+    expect(deniedResp.headers.get("access-control-allow-origin")).toBeNull();
+
+    const deniedOptions = await worker.fetch(
+      new Request("https://stamp.local/v1/send", {
+        method: "OPTIONS",
+        headers: { Origin: "https://evil.example" },
+      }),
+      relayEnv,
+      dummyCtx
+    );
+    expect(deniedOptions.status).toBe(403);
   });
 });

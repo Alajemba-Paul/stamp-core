@@ -143,6 +143,44 @@ export function buildCanonicalAckSigningPayload(params: {
   ].join("\n");
 }
 
+export function buildCanonicalListInboxSigningPayload(params: {
+  recipient_handle: string;
+  timestamp: string;
+  sig_alg: SigAlg;
+}): string {
+  return [
+    "STAMP-LIST-v1",
+    params.recipient_handle,
+    params.timestamp,
+    params.sig_alg,
+  ].join("\n");
+}
+
+export function buildSignedListInboxHeaders(params: {
+  recipientHandle: string;
+  keys: StampKeyBundle;
+  timestamp?: string;
+}): Record<string, string> {
+  const timestamp = params.timestamp ?? new Date().toISOString();
+  const sigAlg: SigAlg = params.keys.sigAlg;
+  const canonical = buildCanonicalListInboxSigningPayload({
+    recipient_handle: params.recipientHandle,
+    timestamp,
+    sig_alg: sigAlg,
+  });
+  const sigBytes = edSign(
+    null,
+    Buffer.from(canonical, "utf8"),
+    loadEd25519PrivateKey(params.keys.sigPrivateKeyDerB64)
+  );
+  return {
+    "X-Stamp-Timestamp": timestamp,
+    "X-Stamp-Sig-Alg": sigAlg,
+    "X-Stamp-Pubkey": params.keys.sigPublicKeyHex,
+    "X-Stamp-Signature": sigBytes.toString("hex"),
+  };
+}
+
 function decodeKeyBytes(encoded: string): Buffer {
   const trimmed = encoded.trim();
   if (/^(0x|0X)?[0-9a-fA-F]+$/.test(trimmed)) {
@@ -912,8 +950,13 @@ export function createStampMcpServer(config: StampMcpConfig): {
       }),
     },
     async ({ handle, limit, auto_ack }) => {
+      const authHeaders = buildSignedListInboxHeaders({
+        recipientHandle: handle,
+        keys,
+      });
       const resp = await fetchFn(
-        `${config.relayUrl}/v1/inbox/${encodeURIComponent(handle)}?limit=${limit ?? 50}`
+        `${config.relayUrl}/v1/inbox/${encodeURIComponent(handle)}?limit=${limit ?? 50}`,
+        { headers: authHeaders }
       );
       if (!resp.ok) {
         const errBody = await resp.text();

@@ -34,14 +34,15 @@ npx wrangler login
 npx wrangler secret put ALCHEMY_RPC_URL
 npx wrangler secret put OWNER_SIG_PUBKEY
 npx wrangler secret put RELAY_PAY_TO_ADDRESS
-# Optional: on-chain transferWithAuthorization broadcaster
-# npx wrangler secret put RELAY_FACILITATOR_PRIVATE_KEY
+npx wrangler secret put RELAY_FACILITATOR_PRIVATE_KEY  # REQUIRED (503 if unset)
+npx wrangler secret put RELAY_GATEWAY_TOKEN            # Recommended for HTTP email-gateway auth
+npx wrangler secret put CORS_ORIGINS                   # Optional exact origin allowlist
 
 npm run deploy
 ```
 
 ### 3. Deploy `email-gateway/` (`stamp-email-gateway`)
-Update `PAY_DOMAIN` and `RELAY_URL` in `email-gateway/wrangler.toml` (or uncomment `[[services]]` for `RELAY_SERVICE` zero-hop routing):
+Set a real public hostname for `PAY_DOMAIN` (not `stamp.local`) and uncomment `[[services]]` for `RELAY_SERVICE` zero-hop routing in `email-gateway/wrangler.toml`:
 ```bash
 cd ../email-gateway
 npm ci
@@ -49,6 +50,10 @@ npm run typecheck && npm test
 
 npx wrangler secret put ALCHEMY_RPC_URL
 npx wrangler secret put RELAY_PAY_TO_ADDRESS
+npx wrangler secret put RELAY_FACILITATOR_PRIVATE_KEY  # REQUIRED for quarantine-only email settlement
+npx wrangler secret put OPERATOR_API_TOKEN             # REQUIRED for operator /v1/quarantine/:id access
+npx wrangler secret put RELAY_GATEWAY_TOKEN            # Must match relay if using HTTP RELAY_URL
+npx wrangler secret put CORS_ORIGINS                   # Optional exact origin allowlist
 
 npm run deploy
 ```
@@ -69,12 +74,15 @@ git clone https://github.com/Alajemba-Paul/stamp-core.git
 cd stamp-core
 cp .env.example .env
 ```
-Fill in at minimum:
+Required secrets (missing values fail closed with HTTP `503` / `401`):
 - `OWNER_SIG_PUBKEY`
 - `RELAY_PAY_TO_ADDRESS`
+- `RELAY_FACILITATOR_PRIVATE_KEY`
 - `ALCHEMY_RPC_URL`
-- `PAY_DOMAIN`
+- `PAY_DOMAIN` (real public hostname, not `stamp.local`)
 - `INBOUND_WEBHOOK_SECRET` (random secret for `POST /inbound/email` Bearer or HMAC-SHA256 verification)
+- `OPERATOR_API_TOKEN` (for operator `GET`/`DELETE /v1/quarantine/:id`)
+- Recommended: `RELAY_GATEWAY_TOKEN`, `CORS_ORIGINS`, `AUTHSERV_ID`
 
 ### 2. Start Both Services (One Command)
 ```bash
@@ -96,6 +104,8 @@ Point Postmark, Mailgun, Resend, or your own SMTP forwarder to:
 Authenticate with **either**:
 - `Authorization: Bearer <INBOUND_WEBHOOK_SECRET>`
 - `X-Stamp-Signature: sha256=<HMAC_SHA256_HEX_OF_RAW_BODY>`
+
+Note: DKIM/DMARC flags are parsed strictly from `Authentication-Results` headers. Client-supplied `dkimPass`/`dmarcPass` JSON booleans are ignored.
 
 ### 4. Railway / Fly.io Notes
 - Deploy the repo root `Dockerfile` with a persistent volume mounted at `/app/data`.

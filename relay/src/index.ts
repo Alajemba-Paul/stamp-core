@@ -29,6 +29,8 @@ export interface Env {
   OWNER_SIG_PUBKEY?: string;
   RELAY_PAY_TO_ADDRESS?: string;
   RELAY_FACILITATOR_PRIVATE_KEY?: string;
+  CORS_ORIGINS?: string;
+  RELAY_GATEWAY_TOKEN?: string;
 }
 
 export type EnvelopeType = "peer_handoff" | "external_dm";
@@ -254,9 +256,13 @@ interface SettlementOutcome {
   ok: boolean;
   definitiveRevert: boolean;
   txHash?: string;
-  mode: "stub_base_sepolia" | "eip3009_verified_rpc" | "eip3009_onchain_settled";
+  mode: "eip3009_onchain_settled";
   error?: string;
 }
+
+const MAX_CIPHERTEXT_BYTES = 256 * 1024; // 256 KiB decoded ciphertext cap
+const MAX_REQUEST_BODY_BYTES = 512 * 1024; // 512 KiB raw JSON body cap
+const AUTH_TIMESTAMP_SKEW_MS = 5 * 60 * 1000; // ±5 minutes replay window
 
 const SUPPORTED_SIG_ALGS = new Set<SigAlg>(["ed25519", "ml-dsa-65"]);
 const SUPPORTED_ENC_ALGS = new Set<EncAlg>([
@@ -435,6 +441,19 @@ export function buildCanonicalAckSigningPayload(
   ].join("\n");
 }
 
+export function buildCanonicalListInboxSigningPayload(params: {
+  recipient_handle: string;
+  timestamp: string;
+  sig_alg: SigAlg;
+}): string {
+  return [
+    "STAMP-LIST-v1",
+    params.recipient_handle,
+    params.timestamp,
+    params.sig_alg,
+  ].join("\n");
+}
+
 export async function computeActionRef(
   senderId: string,
   recipientHandle: string,
@@ -457,9 +476,15 @@ function isValidIsoTimestamp(value: string): boolean {
   return Number.isFinite(parsed);
 }
 
+function isTimestampWithinSkew(value: string, maxSkewMs = AUTH_TIMESTAMP_SKEW_MS): boolean {
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return false;
+  return Math.abs(Date.now() - parsed) <= maxSkewMs;
+}
+
 async function validateEnvelope(
   raw: unknown
-): Promise<{ ok: true; envelope: StampEnvelope } | { ok: false; error: string }> {
+): Promise<{ ok: true; envelope: StampEnvelope } | { ok: false; status?: number; error: string }> {
   if (!isRecord(raw)) {
     return { ok: false, error: "Envelope must be a JSON object." };
   }
@@ -577,11 +602,27 @@ async function validateEnvelope(
     }
   }
 
+  if (raw.ciphertext.length > Math.ceil((MAX_CIPHERTEXT_BYTES * 4) / 3) + 16) {
+    return {
+      ok: false,
+      status: 413,
+      error: `Ciphertext exceeds maximum allowed size of ${MAX_CIPHERTEXT_BYTES} bytes.`,
+    };
+  }
+
   let ciphertextBytes: Uint8Array;
   try {
     ciphertextBytes = base64ToBytes(raw.ciphertext);
   } catch {
     return { ok: false, error: "Envelope 'ciphertext' must be valid Base64." };
+  }
+
+  if (ciphertextBytes.byteLength > MAX_CIPHERTEXT_BYTES) {
+    return {
+      ok: false,
+      status: 413,
+      error: `Decoded ciphertext exceeds maximum allowed size of ${MAX_CIPHERTEXT_BYTES} bytes.`,
+    };
   }
 
   const computedPayloadHash = await sha256Hex(ciphertextBytes);
@@ -638,11 +679,29 @@ async function validateEnvelope(
 // x402 v2 Protocol Helpers & Base Sepolia Verification Hook
 // ---------------------------------------------------------------------------
 
-function buildPaymentRequiredHeader(env: Env, resourceUrl: string): string {
+function isValidNonZeroPayee(address: string | undefined): address is Address {
+  if (!address) return false;
+  const trimmed = address.trim();
+  return EVM_ADDRESS_PATTERN.test(trimmed) && trimmed.toLowerCase() !== ZERO_ADDRESS;
+}
+
+function isValidFacilitatorKey(key: string | undefined): key is Hex {
+  if (!key) return false;
+  return /^0x[0-9a-fA-F]{64}$/.test(key.trim());
+}
+
+function buildPaymentRequiredHeader(env: Env, resourceUrl: string): string | null {
+  if (!isValidNonZeroPayee(env.RELAY_PAY_TO_ADDRESS)) {
+    return null;
+  }
+
   const network = env.DEFAULT_NETWORK || "eip155:84532";
   const amount = env.DEFAULT_PRICE_USDC || "50000";
-  const asset = env.BASE_SEPOLIA_USDC_CONTRACT || DEFAULT_BASE_SEPOLIA_USDC;
-  const payTo = env.RELAY_PAY_TO_ADDRESS || ZERO_ADDRESS;
+  const asset = getUsdcContractForNetwork(
+    network,
+    network === "eip155:84532" ? env.BASE_SEPOLIA_USDC_CONTRACT : undefined
+  );
+  const payTo = env.RELAY_PAY_TO_ADDRESS.trim();
 
   return encodeJsonBase64({
     x402Version: 2,
@@ -671,31 +730,82 @@ function buildPaymentRequiredHeader(env: Env, resourceUrl: string): string {
 
 function parsePaymentSignatureHeader(
   headerValue: string,
-  env: Env
-): { ok: true; payment: NormalizedExactPayment } | { ok: false; error: string } {
+  env: Env,
+  expectedActionRef: string
+):
+  | { ok: true; payment: NormalizedExactPayment }
+  | { ok: false; status: number; errorCode: string; error: string } {
+  if (!isValidNonZeroPayee(env.RELAY_PAY_TO_ADDRESS)) {
+    return {
+      ok: false,
+      status: 503,
+      errorCode: "payment_payee_unconfigured",
+      error: "RELAY_PAY_TO_ADDRESS secret is not configured (or is zero address).",
+    };
+  }
+
   let decoded: X402PaymentPayload;
   try {
     decoded = decodeJsonBase64<X402PaymentPayload>(headerValue);
   } catch {
-    return { ok: false, error: "PAYMENT-SIGNATURE header must be valid Base64-encoded JSON." };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "invalid_payment_signature",
+      error: "PAYMENT-SIGNATURE header must be valid Base64-encoded JSON.",
+    };
   }
 
   if (typeof decoded !== "object" || decoded === null || Array.isArray(decoded)) {
-    return { ok: false, error: "PAYMENT-SIGNATURE payload must be a JSON object." };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "invalid_payment_signature",
+      error: "PAYMENT-SIGNATURE payload must be a JSON object.",
+    };
   }
 
   const auth = isRecord(decoded.payload?.authorization)
     ? decoded.payload.authorization
     : decoded;
 
+  const expectedNetwork = (env.DEFAULT_NETWORK || "eip155:84532").toLowerCase();
   const network = String(
-    decoded.accepted?.network ?? decoded.network ?? env.DEFAULT_NETWORK ?? "eip155:84532"
+    decoded.accepted?.network ?? decoded.network ?? expectedNetwork
   ).toLowerCase();
 
   if (!SUPPORTED_NETWORKS.has(network)) {
     return {
       ok: false,
+      status: 400,
+      errorCode: "invalid_payment_network",
       error: `Unsupported CAIP-2 network '${network}'. Expected 'eip155:84532' or 'eip155:8453'.`,
+    };
+  }
+  if (network !== expectedNetwork) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "payment_network_mismatch",
+      error: `Payment network '${network}' does not match required network '${expectedNetwork}'.`,
+    };
+  }
+
+  const tokenContract = getUsdcContractForNetwork(
+    network,
+    network === "eip155:84532" ? env.BASE_SEPOLIA_USDC_CONTRACT : undefined
+  );
+
+  if (
+    typeof decoded.accepted?.asset === "string" &&
+    decoded.accepted.asset.trim().length > 0 &&
+    decoded.accepted.asset.trim().toLowerCase() !== tokenContract.toLowerCase()
+  ) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "payment_asset_mismatch",
+      error: `Payment asset '${decoded.accepted.asset}' does not match required USDC contract '${tokenContract}'.`,
     };
   }
 
@@ -713,55 +823,113 @@ function parsePaymentSignatureHeader(
     s: decoded.payload?.s ?? decoded.s,
   });
   if (!sigParsed.ok) {
-    return { ok: false, error: sigParsed.error };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "invalid_payment_signature",
+      error: sigParsed.error,
+    };
   }
 
   if (typeof from !== "string" || !EVM_ADDRESS_PATTERN.test(from)) {
-    return { ok: false, error: "Invalid x402 'from' address." };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "invalid_payment_signature",
+      error: "Invalid x402 'from' address.",
+    };
   }
   if (typeof to !== "string" || !EVM_ADDRESS_PATTERN.test(to)) {
-    return { ok: false, error: "Invalid x402 'to' address." };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "invalid_payment_signature",
+      error: "Invalid x402 'to' address.",
+    };
+  }
+  if (from.toLowerCase() === to.toLowerCase()) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "self_payment_not_allowed",
+      error: "x402 'from' and 'to' addresses must differ.",
+    };
   }
   if (typeof value !== "string" || !UINT_STRING_PATTERN.test(value)) {
-    return { ok: false, error: "Invalid x402 'value' (must be atomic unit decimal string)." };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "invalid_payment_signature",
+      error: "Invalid x402 'value' (must be atomic unit decimal string).",
+    };
   }
   if (typeof nonce !== "string" || !BYTES32_HEX_PATTERN.test(nonce)) {
-    return { ok: false, error: "Invalid x402 'nonce' (must be 32-byte 0x-prefixed hex)." };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "invalid_payment_signature",
+      error: "Invalid x402 'nonce' (must be 32-byte 0x-prefixed hex).",
+    };
+  }
+
+  // P0.2: Bind EIP-3009 authorization nonce directly to this envelope's action_ref.
+  const expectedNonce = `0x${expectedActionRef.toLowerCase()}`;
+  if (nonce.toLowerCase() !== expectedNonce) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "payment_nonce_action_mismatch",
+      error: "x402 'nonce' must equal '0x' + envelope.action_ref to bind payment to this message.",
+    };
   }
 
   const validAfter = Number(validAfterRaw);
   const validBefore = Number(validBeforeRaw);
   if (!Number.isFinite(validAfter) || !Number.isFinite(validBefore)) {
-    return { ok: false, error: "Invalid x402 'validAfter' or 'validBefore' timestamp." };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "invalid_payment_signature",
+      error: "Invalid x402 'validAfter' or 'validBefore' timestamp.",
+    };
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
   if (nowSec < validAfter) {
-    return { ok: false, error: "x402 authorization is not yet valid (validAfter in future)." };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "payment_not_yet_valid",
+      error: "x402 authorization is not yet valid (validAfter in future).",
+    };
   }
   if (nowSec > validBefore) {
-    return { ok: false, error: "x402 authorization has expired (validBefore passed)." };
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "payment_expired",
+      error: "x402 authorization has expired (validBefore passed).",
+    };
   }
 
   const requiredPrice = BigInt(env.DEFAULT_PRICE_USDC || "50000");
   if (BigInt(value) < requiredPrice) {
     return {
       ok: false,
+      status: 400,
+      errorCode: "insufficient_payment_amount",
       error: `Insufficient x402 amount '${value}'. Minimum required is '${requiredPrice.toString()}'.`,
     };
   }
 
-  if (
-    env.RELAY_PAY_TO_ADDRESS &&
-    env.RELAY_PAY_TO_ADDRESS.toLowerCase() !== to.toLowerCase()
-  ) {
-    return { ok: false, error: "x402 'to' address does not match relay payTo address." };
+  if (env.RELAY_PAY_TO_ADDRESS.trim().toLowerCase() !== to.toLowerCase()) {
+    return {
+      ok: false,
+      status: 400,
+      errorCode: "payment_payee_mismatch",
+      error: "x402 'to' address does not match relay payTo address.",
+    };
   }
-
-  const tokenContract = getUsdcContractForNetwork(
-    network,
-    network === "eip155:84532" ? env.BASE_SEPOLIA_USDC_CONTRACT : undefined
-  );
 
   return {
     ok: true,
@@ -780,159 +948,158 @@ function parsePaymentSignatureHeader(
 }
 
 /**
- * Verifies EIP-3009 `transferWithAuthorization` against Base Sepolia (`eip155:84532`)
- * or Base Mainnet (`eip155:8453`):
- *   1. Confirms `eth_chainId` matches the CAIP-2 network via `ALCHEMY_RPC_URL`.
- *   2. Checks on-chain `authorizationState(from, nonce) == false` before settling.
- *   3. When `RELAY_FACILITATOR_PRIVATE_KEY` is configured, submits
- *      `transferWithAuthorization(from, to, value, validAfter, validBefore, nonce, v, r, s)`
- *      on-chain and returns the live tx hash. Otherwise returns a verified RPC receipt.
+ * Verifies and settles EIP-3009 `transferWithAuthorization` on-chain.
+ * Fail-closed invariant (P0.1):
+ *   - Requires BOTH `ALCHEMY_RPC_URL` and `RELAY_FACILITATOR_PRIVATE_KEY`.
+ *   - Checks `eth_chainId` and `authorizationState(from, nonce) == false`.
+ *   - Submits `transferWithAuthorization` on-chain, waits for mined receipt
+ *     with `status === "success"`, and re-checks `authorizationState == true`.
+ *   - Never synthesizes fake tx hashes or confirms unsettled authorizations.
  */
 async function verifyAndSettleX402Payment(
   payment: NormalizedExactPayment,
-  actionRef: string,
+  _actionRef: string,
   env: Env
-): Promise<SettlementOutcome> {
+): Promise<SettlementOutcome & { status?: number; errorCode?: string }> {
+  if (!env.ALCHEMY_RPC_URL || env.ALCHEMY_RPC_URL.trim().length === 0) {
+    return {
+      ok: false,
+      definitiveRevert: false,
+      status: 503,
+      errorCode: "payment_rpc_unconfigured",
+      mode: "eip3009_onchain_settled",
+      error: "ALCHEMY_RPC_URL is not configured; refusing to confirm unsettled payment.",
+    };
+  }
+
+  if (!isValidFacilitatorKey(env.RELAY_FACILITATOR_PRIVATE_KEY)) {
+    return {
+      ok: false,
+      definitiveRevert: false,
+      status: 503,
+      errorCode: "payment_facilitator_unconfigured",
+      mode: "eip3009_onchain_settled",
+      error: "RELAY_FACILITATOR_PRIVATE_KEY is not configured; refusing to confirm unsettled payment.",
+    };
+  }
+
+  const rpcUrl = env.ALCHEMY_RPC_URL.trim();
+  const facilitatorKey = env.RELAY_FACILITATOR_PRIVATE_KEY.trim() as Hex;
   const expectedChainIdHex = payment.network === "eip155:8453" ? "0x2105" : "0x14a34";
 
-  if (env.ALCHEMY_RPC_URL && env.ALCHEMY_RPC_URL.trim().length > 0) {
-    try {
-      const rpcResp = await fetch(env.ALCHEMY_RPC_URL, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "eth_chainId",
-          params: [],
-        }),
-      });
+  try {
+    const rpcResp = await fetch(rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "eth_chainId",
+        params: [],
+      }),
+    });
 
-      if (!rpcResp.ok) {
-        return {
-          ok: false,
-          definitiveRevert: false,
-          mode: "eip3009_verified_rpc",
-          error: `Alchemy RPC HTTP ${rpcResp.status}`,
-        };
-      }
-
-      const rpcJson = (await rpcResp.json()) as {
-        result?: string;
-        error?: { message?: string };
-      };
-      if (rpcJson.error) {
-        return {
-          ok: false,
-          definitiveRevert: false,
-          mode: "eip3009_verified_rpc",
-          error: rpcJson.error.message ?? "Alchemy RPC returned an error.",
-        };
-      }
-      if (!rpcJson.result || rpcJson.result.toLowerCase() !== expectedChainIdHex) {
-        return {
-          ok: false,
-          definitiveRevert: true,
-          mode: "eip3009_verified_rpc",
-          error: `RPC chainId mismatch: expected ${expectedChainIdHex}, got ${rpcJson.result ?? "null"}.`,
-        };
-      }
-
-      // On-chain EIP-3009 replay protection: authorizationState(from, nonce) must be false.
-      const authState = await checkAuthorizationStateOnChain(
-        env.ALCHEMY_RPC_URL,
-        payment.tokenContract,
-        payment.from,
-        payment.nonce
-      );
-      if (!authState.ok) {
-        return {
-          ok: false,
-          definitiveRevert: authState.definitiveRevert,
-          mode: "eip3009_verified_rpc",
-          error: authState.error,
-        };
-      }
-      if (authState.used) {
-        return {
-          ok: false,
-          definitiveRevert: true,
-          mode: "eip3009_verified_rpc",
-          error: "authorization_already_used: EIP-3009 authorizationState(from, nonce) is already true on-chain.",
-        };
-      }
-
-      // If a facilitator relayer key is configured, broadcast transferWithAuthorization on-chain.
-      if (
-        env.RELAY_FACILITATOR_PRIVATE_KEY &&
-        /^0x[0-9a-fA-F]{64}$/.test(env.RELAY_FACILITATOR_PRIVATE_KEY.trim())
-      ) {
-        const txResult = await submitTransferWithAuthorizationOnChain({
-          rpcUrl: env.ALCHEMY_RPC_URL,
-          network: payment.network,
-          tokenContract: payment.tokenContract,
-          facilitatorPrivateKey: env.RELAY_FACILITATOR_PRIVATE_KEY.trim() as Hex,
-          auth: {
-            from: payment.from,
-            to: payment.to,
-            value: BigInt(payment.value),
-            validAfter: BigInt(payment.validAfter),
-            validBefore: BigInt(payment.validBefore),
-            nonce: payment.nonce,
-          },
-          sig: payment.sig,
-        });
-        if (!txResult.ok) {
-          return {
-            ok: false,
-            definitiveRevert: txResult.definitiveRevert,
-            mode: "eip3009_onchain_settled",
-            error: txResult.error,
-          };
-        }
-        return {
-          ok: true,
-          definitiveRevert: false,
-          txHash: txResult.txHash,
-          mode: "eip3009_onchain_settled",
-        };
-      }
-
-      // EIP-712 signature + chainId + on-chain authorizationState(false) all verified.
-      const receiptHash =
-        "0x" +
-        (await sha256Hex(
-          `eip3009:${payment.network}:${payment.tokenContract}:${payment.from}:${payment.nonce}:${actionRef}`
-        ));
-      return {
-        ok: true,
-        definitiveRevert: false,
-        txHash: receiptHash,
-        mode: "eip3009_verified_rpc",
-      };
-    } catch (err) {
-      // Network ambiguity: keep PaymentLockDO in PENDING so nonce cannot be double-spent.
+    if (!rpcResp.ok) {
       return {
         ok: false,
         definitiveRevert: false,
-        mode: "eip3009_verified_rpc",
-        error: `Alchemy RPC unreachable: ${err instanceof Error ? err.message : String(err)}`,
+        mode: "eip3009_onchain_settled",
+        error: `Alchemy RPC HTTP ${rpcResp.status}`,
       };
     }
-  }
 
-  // Local stub when ALCHEMY_RPC_URL is not configured (EIP-712 signature is still verified).
-  const stubTxHash =
-    "0x" +
-    (await sha256Hex(
-      `stub:${payment.network}:${payment.from}:${payment.nonce}:${actionRef}`
-    ));
-  return {
-    ok: true,
-    definitiveRevert: false,
-    txHash: stubTxHash,
-    mode: "stub_base_sepolia",
-  };
+    const rpcJson = (await rpcResp.json()) as {
+      result?: string;
+      error?: { message?: string };
+    };
+    if (rpcJson.error) {
+      return {
+        ok: false,
+        definitiveRevert: false,
+        mode: "eip3009_onchain_settled",
+        error: rpcJson.error.message ?? "Alchemy RPC returned an error.",
+      };
+    }
+    if (!rpcJson.result || rpcJson.result.toLowerCase() !== expectedChainIdHex) {
+      return {
+        ok: false,
+        definitiveRevert: true,
+        mode: "eip3009_onchain_settled",
+        error: `RPC chainId mismatch: expected ${expectedChainIdHex}, got ${rpcJson.result ?? "null"}.`,
+      };
+    }
+
+    // On-chain EIP-3009 replay protection: authorizationState(from, nonce) must be false.
+    const authState = await checkAuthorizationStateOnChain(
+      rpcUrl,
+      payment.tokenContract,
+      payment.from,
+      payment.nonce
+    );
+    if (!authState.ok) {
+      return {
+        ok: false,
+        definitiveRevert: authState.definitiveRevert,
+        mode: "eip3009_onchain_settled",
+        error: authState.error,
+      };
+    }
+    if (authState.used) {
+      return {
+        ok: false,
+        definitiveRevert: true,
+        mode: "eip3009_onchain_settled",
+        error: "authorization_already_used: EIP-3009 authorizationState(from, nonce) is already true on-chain.",
+      };
+    }
+
+    const txResult = await submitTransferWithAuthorizationOnChain({
+      rpcUrl,
+      network: payment.network,
+      tokenContract: payment.tokenContract,
+      facilitatorPrivateKey: facilitatorKey,
+      auth: {
+        from: payment.from,
+        to: payment.to,
+        value: BigInt(payment.value),
+        validAfter: BigInt(payment.validAfter),
+        validBefore: BigInt(payment.validBefore),
+        nonce: payment.nonce,
+      },
+      sig: payment.sig,
+    });
+    if (!txResult.ok) {
+      return {
+        ok: false,
+        definitiveRevert: txResult.definitiveRevert,
+        mode: "eip3009_onchain_settled",
+        error: txResult.error,
+      };
+    }
+    if (!BYTES32_HEX_PATTERN.test(txResult.txHash)) {
+      return {
+        ok: false,
+        definitiveRevert: false,
+        mode: "eip3009_onchain_settled",
+        error: "Facilitator returned malformed transaction hash.",
+      };
+    }
+
+    return {
+      ok: true,
+      definitiveRevert: false,
+      txHash: txResult.txHash,
+      mode: "eip3009_onchain_settled",
+    };
+  } catch (err) {
+    // Network ambiguity: keep PaymentLockDO in PENDING so nonce cannot be double-spent.
+    return {
+      ok: false,
+      definitiveRevert: false,
+      mode: "eip3009_onchain_settled",
+      error: `Alchemy RPC unreachable: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1288,42 +1455,222 @@ export class InboxDO extends DurableObject<Env> {
 // HTTP Route Handlers
 // ---------------------------------------------------------------------------
 
-const CORS_HEADERS: Record<string, string> = {
-  "access-control-allow-origin": "*",
+const BASE_CORS_HEADERS: Record<string, string> = {
   "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
-  "access-control-allow-headers": "Content-Type, PAYMENT-SIGNATURE",
-  "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+  "access-control-allow-headers":
+    "Content-Type, PAYMENT-SIGNATURE, X-Stamp-Timestamp, X-Stamp-Sig-Alg, X-Stamp-Pubkey, X-Stamp-Signature, X-Stamp-Gateway-Auth",
+  "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE, Retry-After",
 };
+
+function parseAllowedOrigins(env: Env): Set<string> {
+  const raw = env.CORS_ORIGINS ?? "";
+  const set = new Set<string>();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (trimmed.length > 0 && trimmed !== "*") {
+      set.add(trimmed);
+    }
+  }
+  return set;
+}
+
+function buildCorsHeaders(
+  request: Request,
+  env: Env
+): { headers: Record<string, string>; originAllowed: boolean } {
+  const origin = request.headers.get("origin");
+  if (!origin) {
+    return { headers: { vary: "Origin" }, originAllowed: true };
+  }
+  const allowlist = parseAllowedOrigins(env);
+  if (allowlist.has(origin)) {
+    return {
+      headers: {
+        ...BASE_CORS_HEADERS,
+        "access-control-allow-origin": origin,
+        vary: "Origin",
+      },
+      originAllowed: true,
+    };
+  }
+  return { headers: { vary: "Origin" }, originAllowed: false };
+}
 
 function jsonResponse(
   body: unknown,
   status = 200,
+  corsHeaders: Record<string, string> = {},
   extraHeaders?: Record<string, string>
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
-      ...CORS_HEADERS,
+      "x-content-type-options": "nosniff",
+      ...corsHeaders,
       ...extraHeaders,
     },
   });
 }
 
-async function handleSend(request: Request, env: Env): Promise<Response> {
-  let rawBody: unknown;
-  try {
-    rawBody = await request.json();
-  } catch {
-    return jsonResponse({ error: "invalid_json", message: "Request body must be valid JSON." }, 400);
+// Lightweight per-isolate sliding-window rate limiter (defense in depth alongside WAF/RL).
+const MAX_RATE_LIMIT_KEYS = 10_000;
+const rateLimitBuckets = new Map<string, number[]>();
+
+function checkRateLimit(
+  key: string,
+  limit: number,
+  windowMs: number
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const existing = rateLimitBuckets.get(key) ?? [];
+  const active = existing.filter((ts) => ts > cutoff);
+
+  if (active.length >= limit) {
+    const oldest = active[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    rateLimitBuckets.set(key, active);
+    return { allowed: false, retryAfterSec };
   }
 
-  const validation = await validateEnvelope(rawBody);
+  active.push(now);
+  rateLimitBuckets.set(key, active);
+
+  if (rateLimitBuckets.size > MAX_RATE_LIMIT_KEYS) {
+    const firstKey = rateLimitBuckets.keys().next().value;
+    if (firstKey !== undefined) {
+      rateLimitBuckets.delete(firstKey);
+    }
+  }
+
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function getClientIp(request: Request): string {
+  return (
+    request.headers.get("cf-connecting-ip")?.trim() ||
+    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+    "unknown"
+  );
+}
+
+async function readJsonWithCap(
+  request: Request,
+  maxBytes: number
+): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string; message: string }> {
+  const contentLengthHeader = request.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        error: "payload_too_large",
+        message: `Request body exceeds maximum allowed size of ${maxBytes} bytes.`,
+      };
+    }
+  }
+
+  let rawText: string;
+  try {
+    rawText = await request.text();
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      error: "invalid_body",
+      message: "Failed to read request body.",
+    };
+  }
+
+  if (new TextEncoder().encode(rawText).byteLength > maxBytes) {
+    return {
+      ok: false,
+      status: 413,
+      error: "payload_too_large",
+      message: `Request body exceeds maximum allowed size of ${maxBytes} bytes.`,
+    };
+  }
+
+  try {
+    return { ok: true, data: JSON.parse(rawText) };
+  } catch {
+    return {
+      ok: false,
+      status: 400,
+      error: "invalid_json",
+      message: "Request body must be valid JSON.",
+    };
+  }
+}
+
+function verifyGatewayAuthHeader(request: Request, env: Env): boolean {
+  const configured = env.RELAY_GATEWAY_TOKEN?.trim();
+  if (!configured) return true;
+  const provided = request.headers.get("x-stamp-gateway-auth")?.trim();
+  if (!provided) return false;
+  const textEncoder = new TextEncoder();
+  return timingSafeEqualBytes(textEncoder.encode(configured), textEncoder.encode(provided));
+}
+
+async function handleSend(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>
+): Promise<Response> {
+  const clientIp = getClientIp(request);
+  const ipLimit = checkRateLimit(`send:ip:${clientIp}`, 60, 60_000);
+  if (!ipLimit.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", message: "Too many send requests from this IP." },
+      429,
+      corsHeaders,
+      { "Retry-After": String(ipLimit.retryAfterSec) }
+    );
+  }
+
+  const bodyResult = await readJsonWithCap(request, MAX_REQUEST_BODY_BYTES);
+  if (!bodyResult.ok) {
+    return jsonResponse(
+      { error: bodyResult.error, message: bodyResult.message },
+      bodyResult.status,
+      corsHeaders
+    );
+  }
+
+  const validation = await validateEnvelope(bodyResult.data);
   if (!validation.ok) {
-    return jsonResponse({ error: "invalid_envelope", message: validation.error }, 400);
+    return jsonResponse(
+      { error: validation.status === 413 ? "payload_too_large" : "invalid_envelope", message: validation.error },
+      validation.status ?? 400,
+      corsHeaders
+    );
   }
 
   const envelope = validation.envelope;
+
+  const handleLimit = checkRateLimit(`send:handle:${envelope.recipient_handle}`, 60, 60_000);
+  if (!handleLimit.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", message: "Too many send requests for this recipient handle." },
+      429,
+      corsHeaders,
+      { "Retry-After": String(handleLimit.retryAfterSec) }
+    );
+  }
+
+  // P2.2: If RELAY_GATEWAY_TOKEN is configured, smtp: senders must authenticate as the gateway.
+  if (envelope.sender_id.startsWith("smtp:") && !verifyGatewayAuthHeader(request, env)) {
+    return jsonResponse(
+      {
+        error: "gateway_auth_required",
+        message: "smtp: sender envelopes require valid X-Stamp-Gateway-Auth header.",
+      },
+      403,
+      corsHeaders
+    );
+  }
 
   // Validate encryption/KEM adapter via crypto-agile registry.
   const encAdapter = getEncryptionAdapter(envelope.enc_alg);
@@ -1333,7 +1680,8 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
         error: "unsupported_enc_alg",
         message: `Encryption algorithm '${envelope.enc_alg}' adapter is not installed on this relay.`,
       },
-      501
+      501,
+      corsHeaders
     );
   }
   try {
@@ -1349,16 +1697,18 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
     if (!encCheck.ok) {
       return jsonResponse(
         { error: encCheck.errorCode ?? "invalid_enc_params", message: encCheck.error },
-        encCheck.status ?? 400
+        encCheck.status ?? 400,
+        corsHeaders
       );
     }
-  } catch (err) {
+  } catch {
     return jsonResponse(
       {
         error: "malformed_crypto_encoding",
-        message: `Malformed encryption key encoding: ${err instanceof Error ? err.message : String(err)}`,
+        message: "Malformed encryption key encoding.",
       },
-      400
+      400,
+      corsHeaders
     );
   }
 
@@ -1373,7 +1723,8 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
           error: "owner_pubkey_unconfigured",
           message: "OWNER_SIG_PUBKEY secret is not configured on the relay.",
         },
-        503
+        503,
+        corsHeaders
       );
     }
 
@@ -1385,7 +1736,8 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
     } catch {
       return jsonResponse(
         { error: "invalid_pubkey", message: "Malformed OWNER_SIG_PUBKEY or sender_pubkey." },
-        400
+        400,
+        corsHeaders
       );
     }
 
@@ -1395,7 +1747,8 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
           error: "same_owner_key_mismatch",
           message: "is_same_owner=true rejected: sender_pubkey does not match configured owner key.",
         },
-        403
+        403,
+        corsHeaders
       );
     }
 
@@ -1408,7 +1761,8 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
     if (!sigCheck.ok) {
       return jsonResponse(
         { error: sigCheck.errorCode ?? "invalid_signature", message: sigCheck.error },
-        sigCheck.status ?? 403
+        sigCheck.status ?? 403,
+        corsHeaders
       );
     }
 
@@ -1432,12 +1786,16 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
       })
     );
 
-    return jsonResponse({
-      ok: true,
-      deduplicated: !stored.inserted,
-      bypassed_x402: true,
-      receipt: stored.receipt,
-    });
+    return jsonResponse(
+      {
+        ok: true,
+        deduplicated: !stored.inserted,
+        bypassed_x402: true,
+        receipt: stored.receipt,
+      },
+      200,
+      corsHeaders
+    );
   }
 
   // external_dm: verify sender signature first.
@@ -1450,7 +1808,8 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
   if (!senderSigCheck.ok) {
     return jsonResponse(
       { error: senderSigCheck.errorCode ?? "invalid_signature", message: senderSigCheck.error },
-      senderSigCheck.status ?? 403
+      senderSigCheck.status ?? 403,
+      corsHeaders
     );
   }
 
@@ -1466,6 +1825,7 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
         receipt: existingReceipt,
       },
       200,
+      corsHeaders,
       {
         "PAYMENT-RESPONSE": encodeJsonBase64({
           x402Version: 2,
@@ -1478,28 +1838,75 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
     );
   }
 
+  // P0.1 / P0.2: Fail closed BEFORE issuing a challenge or acquiring a lock if
+  // payee, RPC, or facilitator settlement key is missing/invalid.
+  if (!isValidNonZeroPayee(env.RELAY_PAY_TO_ADDRESS)) {
+    return jsonResponse(
+      {
+        error: "payment_payee_unconfigured",
+        message: "RELAY_PAY_TO_ADDRESS secret is not configured on the relay.",
+      },
+      503,
+      corsHeaders
+    );
+  }
+  if (!env.ALCHEMY_RPC_URL || env.ALCHEMY_RPC_URL.trim().length === 0) {
+    return jsonResponse(
+      {
+        error: "payment_rpc_unconfigured",
+        message: "ALCHEMY_RPC_URL secret is not configured on the relay.",
+      },
+      503,
+      corsHeaders
+    );
+  }
+  if (!isValidFacilitatorKey(env.RELAY_FACILITATOR_PRIVATE_KEY)) {
+    return jsonResponse(
+      {
+        error: "payment_facilitator_unconfigured",
+        message: "RELAY_FACILITATOR_PRIVATE_KEY secret is not configured; refusing to accept external_dm without on-chain settlement.",
+      },
+      503,
+      corsHeaders
+    );
+  }
+
   // Require x402 v2 PAYMENT-SIGNATURE header for external_dm.
   const paymentHeader = request.headers.get("PAYMENT-SIGNATURE");
   if (!paymentHeader) {
+    const paymentRequiredHeader = buildPaymentRequiredHeader(env, request.url);
+    if (!paymentRequiredHeader) {
+      return jsonResponse(
+        {
+          error: "payment_payee_unconfigured",
+          message: "RELAY_PAY_TO_ADDRESS secret is not configured on the relay.",
+        },
+        503,
+        corsHeaders
+      );
+    }
     return jsonResponse(
       {
         error: "payment_required",
         message: "external_dm requires a valid x402 v2 PAYMENT-SIGNATURE header.",
         network: env.DEFAULT_NETWORK || "eip155:84532",
         amount: env.DEFAULT_PRICE_USDC || "50000",
+        required_nonce: `0x${envelope.action_ref}`,
       },
       402,
+      corsHeaders,
       {
-        "PAYMENT-REQUIRED": buildPaymentRequiredHeader(env, request.url),
+        "PAYMENT-REQUIRED": paymentRequiredHeader,
       }
     );
   }
 
-  const parsedPayment = parsePaymentSignatureHeader(paymentHeader, env);
+  const parsedPayment = parsePaymentSignatureHeader(paymentHeader, env, envelope.action_ref);
   if (!parsedPayment.ok) {
     return jsonResponse(
-      { error: "invalid_payment_signature", message: parsedPayment.error },
-      400,
+      { error: parsedPayment.errorCode, message: parsedPayment.error },
+      parsedPayment.status,
+      corsHeaders,
       {
         "PAYMENT-RESPONSE": encodeJsonBase64({
           x402Version: 2,
@@ -1511,6 +1918,16 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
   }
 
   const payment = parsedPayment.payment;
+
+  const payerLimit = checkRateLimit(`send:payer:${payment.from}`, 30, 60_000);
+  if (!payerLimit.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", message: "Too many payment attempts from this payer address." },
+      429,
+      corsHeaders,
+      { "Retry-After": String(payerLimit.retryAfterSec) }
+    );
+  }
 
   // Verify EIP-712 typed-data signature for TransferWithAuthorization before acquiring lock.
   const eip3009Domain = buildEip3009Domain(payment.network, payment.tokenContract);
@@ -1533,6 +1950,7 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
         message: "EIP-712 TransferWithAuthorization signature does not recover payment.from.",
       },
       403,
+      corsHeaders,
       {
         "PAYMENT-RESPONSE": encodeJsonBase64({
           x402Version: 2,
@@ -1545,7 +1963,7 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
   }
 
   // Invariant 1: Atomic payment lock strictly inside PaymentLockDO keyed by
-  // lock:{network}:{payment_from}:{nonce}.
+  // lock:{network}:{payment_from}:{nonce} (with nonce bound to action_ref).
   const lockKey = `lock:${payment.network}:${payment.from}:${payment.nonce}`;
   const lockStub = env.LOCK_DO.getByName(lockKey);
 
@@ -1559,29 +1977,30 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
   });
 
   if (!lockResult.acquired) {
+    const isCrossActionReuse = lockResult.lock.action_ref !== envelope.action_ref;
     console.log(
       JSON.stringify({
-        event: "payment_lock_conflict",
+        event: isCrossActionReuse ? "payment_nonce_reuse" : "payment_lock_conflict",
         network: payment.network,
         existing_status: lockResult.lock.status,
-        existing_action_ref: lockResult.lock.action_ref,
-        requested_action_ref: envelope.action_ref,
       })
     );
 
     return jsonResponse(
       {
-        error: "payment_nonce_conflict",
-        message: `Payment lock already held for ${lockKey} (status: ${lockResult.lock.status}).`,
+        error: isCrossActionReuse ? "payment_nonce_reuse" : "payment_nonce_conflict",
+        message: isCrossActionReuse
+          ? "Payment authorization nonce was already locked for a different message."
+          : `Payment lock already held (status: ${lockResult.lock.status}).`,
         lock_status: lockResult.lock.status,
-        existing_action_ref: lockResult.lock.action_ref,
       },
       409,
+      corsHeaders,
       {
         "PAYMENT-RESPONSE": encodeJsonBase64({
           x402Version: 2,
           success: false,
-          errorReason: "PAYMENT_LOCK_CONFLICT",
+          errorReason: isCrossActionReuse ? "PAYMENT_NONCE_REUSE" : "PAYMENT_LOCK_CONFLICT",
           status: lockResult.lock.status,
           network: payment.network,
         }),
@@ -1597,10 +2016,11 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
       await lockStub.resolveLock(lockKey, "REVERTED", null, settlement.error ?? "settlement_reverted");
       return jsonResponse(
         {
-          error: "payment_reverted",
+          error: settlement.errorCode ?? "payment_reverted",
           message: settlement.error ?? "x402 payment verification reverted.",
         },
         402,
+        corsHeaders,
         {
           "PAYMENT-RESPONSE": encodeJsonBase64({
             x402Version: 2,
@@ -1618,17 +2038,17 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
       JSON.stringify({
         event: "payment_settlement_pending_error",
         network: payment.network,
-        action_ref: envelope.action_ref,
         error: settlement.error,
       })
     );
     return jsonResponse(
       {
-        error: "payment_settlement_unavailable",
+        error: settlement.errorCode ?? "payment_settlement_unavailable",
         message: settlement.error ?? "Settlement verifier unreachable; lock held PENDING for safety.",
         lock_status: "PENDING",
       },
-      502,
+      settlement.status ?? 502,
+      corsHeaders,
       {
         "PAYMENT-RESPONSE": encodeJsonBase64({
           x402Version: 2,
@@ -1674,6 +2094,7 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
       receipt: stored.receipt,
     },
     200,
+    corsHeaders,
     {
       "PAYMENT-RESPONSE": encodeJsonBase64({
         x402Version: 2,
@@ -1689,12 +2110,114 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
 }
 
 async function handleListInbox(
+  request: Request,
   handle: string,
   url: URL,
-  env: Env
+  env: Env,
+  corsHeaders: Record<string, string>
 ): Promise<Response> {
+  const clientIp = getClientIp(request);
+  const limitCheck = checkRateLimit(`inbox:${clientIp}:${handle}`, 120, 60_000);
+  if (!limitCheck.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", message: "Too many inbox read requests." },
+      429,
+      corsHeaders,
+      { "Retry-After": String(limitCheck.retryAfterSec) }
+    );
+  }
+
+  // P1.1: Require signed recipient request headers matching OWNER_SIG_PUBKEY.
+  const timestamp = request.headers.get("x-stamp-timestamp")?.trim();
+  const sigAlg = request.headers.get("x-stamp-sig-alg")?.trim();
+  const pubkey = request.headers.get("x-stamp-pubkey")?.trim();
+  const signature = request.headers.get("x-stamp-signature")?.trim();
+
+  if (!timestamp || !sigAlg || !pubkey || !signature) {
+    return jsonResponse(
+      {
+        error: "auth_required",
+        message:
+          "Inbox reads require signed headers: X-Stamp-Timestamp, X-Stamp-Sig-Alg, X-Stamp-Pubkey, X-Stamp-Signature.",
+      },
+      401,
+      corsHeaders
+    );
+  }
+
+  if (!env.OWNER_SIG_PUBKEY || env.OWNER_SIG_PUBKEY.trim().length === 0) {
+    return jsonResponse(
+      {
+        error: "owner_pubkey_unconfigured",
+        message: "OWNER_SIG_PUBKEY secret is not configured on the relay.",
+      },
+      503,
+      corsHeaders
+    );
+  }
+
   if (!HANDLE_PATTERN.test(handle)) {
-    return jsonResponse({ error: "invalid_handle", message: "Invalid recipient handle." }, 400);
+    return jsonResponse(
+      { error: "invalid_handle", message: "Invalid recipient handle." },
+      400,
+      corsHeaders
+    );
+  }
+
+  if (!isValidIsoTimestamp(timestamp) || !isTimestampWithinSkew(timestamp)) {
+    return jsonResponse(
+      { error: "auth_expired", message: "X-Stamp-Timestamp must be ISO-8601 within ±5 minutes." },
+      403,
+      corsHeaders
+    );
+  }
+
+  if (!SUPPORTED_SIG_ALGS.has(sigAlg as SigAlg)) {
+    return jsonResponse(
+      { error: "invalid_sig_alg", message: "Unsupported X-Stamp-Sig-Alg." },
+      400,
+      corsHeaders
+    );
+  }
+
+  let ownerPubBytes: Uint8Array;
+  let reqPubBytes: Uint8Array;
+  try {
+    ownerPubBytes = decodeFlexibleBytes(env.OWNER_SIG_PUBKEY);
+    reqPubBytes = decodeFlexibleBytes(pubkey);
+  } catch {
+    return jsonResponse(
+      { error: "invalid_pubkey", message: "Malformed inbox authentication public key." },
+      400,
+      corsHeaders
+    );
+  }
+
+  if (!timingSafeEqualBytes(ownerPubBytes, reqPubBytes)) {
+    return jsonResponse(
+      { error: "inbox_key_mismatch", message: "Request pubkey does not match configured owner key." },
+      403,
+      corsHeaders
+    );
+  }
+
+  const canonical = buildCanonicalListInboxSigningPayload({
+    recipient_handle: handle,
+    timestamp,
+    sig_alg: sigAlg as SigAlg,
+  });
+  const sigCheck = await verifySignature(
+    sigAlg as SigAlg,
+    canonical,
+    signature,
+    env.OWNER_SIG_PUBKEY
+  );
+  if (!sigCheck.ok) {
+    return jsonResponse(
+      { error: sigCheck.errorCode ?? "invalid_signature", message: sigCheck.error },
+      sigCheck.status ?? 403,
+      corsHeaders
+    );
   }
 
   const rawLimit = Number(url.searchParams.get("limit") ?? "50");
@@ -1702,63 +2225,106 @@ async function handleListInbox(
   const inboxStub = env.INBOX_DO.getByName(`inbox:${handle}`);
   const envelopes = await inboxStub.listMessages(handle, limit);
 
-  return jsonResponse({
-    ok: true,
-    handle,
-    count: envelopes.length,
-    envelopes,
-  });
+  return jsonResponse(
+    {
+      ok: true,
+      handle,
+      count: envelopes.length,
+      envelopes,
+    },
+    200,
+    corsHeaders
+  );
 }
 
-async function handleAck(request: Request, env: Env): Promise<Response> {
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return jsonResponse({ error: "invalid_json", message: "Request body must be valid JSON." }, 400);
+async function handleAck(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>
+): Promise<Response> {
+  const clientIp = getClientIp(request);
+  const limitCheck = checkRateLimit(`ack:ip:${clientIp}`, 120, 60_000);
+  if (!limitCheck.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", message: "Too many ACK requests." },
+      429,
+      corsHeaders,
+      { "Retry-After": String(limitCheck.retryAfterSec) }
+    );
   }
 
+  const bodyResult = await readJsonWithCap(request, 16 * 1024);
+  if (!bodyResult.ok) {
+    return jsonResponse(
+      { error: bodyResult.error, message: bodyResult.message },
+      bodyResult.status,
+      corsHeaders
+    );
+  }
+
+  const body = bodyResult.data;
   if (!isRecord(body)) {
-    return jsonResponse({ error: "invalid_ack", message: "ACK body must be a JSON object." }, 400);
+    return jsonResponse(
+      { error: "invalid_ack", message: "ACK body must be a JSON object." },
+      400,
+      corsHeaders
+    );
   }
 
   const { action_ref, recipient_handle, timestamp, sig_alg, recipient_pubkey, signature } = body;
 
   if (typeof action_ref !== "string" || !SHA256_HEX_PATTERN.test(action_ref)) {
-    return jsonResponse({ error: "invalid_ack", message: "Invalid 'action_ref'." }, 400);
+    return jsonResponse({ error: "invalid_ack", message: "Invalid 'action_ref'." }, 400, corsHeaders);
   }
   if (typeof recipient_handle !== "string" || !HANDLE_PATTERN.test(recipient_handle)) {
-    return jsonResponse({ error: "invalid_ack", message: "Invalid 'recipient_handle'." }, 400);
+    return jsonResponse({ error: "invalid_ack", message: "Invalid 'recipient_handle'." }, 400, corsHeaders);
   }
   if (typeof timestamp !== "string" || !isValidIsoTimestamp(timestamp)) {
-    return jsonResponse({ error: "invalid_ack", message: "Invalid ISO-8601 'timestamp'." }, 400);
+    return jsonResponse({ error: "invalid_ack", message: "Invalid ISO-8601 'timestamp'." }, 400, corsHeaders);
+  }
+  if (!isTimestampWithinSkew(timestamp)) {
+    return jsonResponse(
+      { error: "ack_expired", message: "ACK timestamp must be within ±5 minutes." },
+      403,
+      corsHeaders
+    );
   }
   if (typeof sig_alg !== "string" || !SUPPORTED_SIG_ALGS.has(sig_alg as SigAlg)) {
-    return jsonResponse({ error: "invalid_ack", message: "Invalid or unsupported 'sig_alg'." }, 400);
+    return jsonResponse({ error: "invalid_ack", message: "Invalid or unsupported 'sig_alg'." }, 400, corsHeaders);
   }
   if (typeof recipient_pubkey !== "string" || recipient_pubkey.length < 16) {
-    return jsonResponse({ error: "invalid_ack", message: "Invalid 'recipient_pubkey'." }, 400);
+    return jsonResponse({ error: "invalid_ack", message: "Invalid 'recipient_pubkey'." }, 400, corsHeaders);
   }
   if (typeof signature !== "string" || signature.length < 32) {
-    return jsonResponse({ error: "invalid_ack", message: "Invalid 'signature'." }, 400);
+    return jsonResponse({ error: "invalid_ack", message: "Invalid 'signature'." }, 400, corsHeaders);
   }
 
-  // If OWNER_SIG_PUBKEY is configured, enforce that ACKs deleting hot copies match the owner key.
-  if (env.OWNER_SIG_PUBKEY && env.OWNER_SIG_PUBKEY.trim().length > 0) {
-    let ownerPubBytes: Uint8Array;
-    let ackPubBytes: Uint8Array;
-    try {
-      ownerPubBytes = decodeFlexibleBytes(env.OWNER_SIG_PUBKEY);
-      ackPubBytes = decodeFlexibleBytes(recipient_pubkey);
-    } catch {
-      return jsonResponse({ error: "invalid_pubkey", message: "Malformed ACK public key." }, 400);
-    }
-    if (!timingSafeEqualBytes(ownerPubBytes, ackPubBytes)) {
-      return jsonResponse(
-        { error: "ack_key_mismatch", message: "ACK pubkey does not match configured owner key." },
-        403
-      );
-    }
+  // P0.4: Fail closed if OWNER_SIG_PUBKEY is unset; ACKs must always match configured owner key.
+  if (!env.OWNER_SIG_PUBKEY || env.OWNER_SIG_PUBKEY.trim().length === 0) {
+    return jsonResponse(
+      {
+        error: "owner_pubkey_unconfigured",
+        message: "OWNER_SIG_PUBKEY secret is not configured on the relay.",
+      },
+      503,
+      corsHeaders
+    );
+  }
+
+  let ownerPubBytes: Uint8Array;
+  let ackPubBytes: Uint8Array;
+  try {
+    ownerPubBytes = decodeFlexibleBytes(env.OWNER_SIG_PUBKEY);
+    ackPubBytes = decodeFlexibleBytes(recipient_pubkey);
+  } catch {
+    return jsonResponse({ error: "invalid_pubkey", message: "Malformed ACK public key." }, 400, corsHeaders);
+  }
+  if (!timingSafeEqualBytes(ownerPubBytes, ackPubBytes)) {
+    return jsonResponse(
+      { error: "ack_key_mismatch", message: "ACK pubkey does not match configured owner key." },
+      403,
+      corsHeaders
+    );
   }
 
   const ack: AckRequest = {
@@ -1779,7 +2345,8 @@ async function handleAck(request: Request, env: Env): Promise<Response> {
   if (!sigCheck.ok) {
     return jsonResponse(
       { error: sigCheck.errorCode ?? "invalid_signature", message: sigCheck.error },
-      sigCheck.status ?? 403
+      sigCheck.status ?? 403,
+      corsHeaders
     );
   }
 
@@ -1788,7 +2355,8 @@ async function handleAck(request: Request, env: Env): Promise<Response> {
   if (!result.found) {
     return jsonResponse(
       { error: "not_found", message: "No message receipt found for this action_ref and handle." },
-      404
+      404,
+      corsHeaders
     );
   }
 
@@ -1801,11 +2369,15 @@ async function handleAck(request: Request, env: Env): Promise<Response> {
     })
   );
 
-  return jsonResponse({
-    ok: true,
-    deleted_hot_copy: result.deletedHotCopy,
-    receipt: result.receipt,
-  });
+  return jsonResponse(
+    {
+      ok: true,
+      deleted_hot_copy: result.deletedHotCopy,
+      receipt: result.receipt,
+    },
+    200,
+    corsHeaders
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1816,40 +2388,63 @@ export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
+    const { headers: corsHeaders, originAllowed } = buildCorsHeaders(request, env);
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      if (!originAllowed) {
+        return jsonResponse(
+          { error: "cors_origin_denied", message: "Origin is not in CORS_ORIGINS allowlist." },
+          403,
+          corsHeaders
+        );
+      }
+      return new Response(null, { status: 204, headers: corsHeaders });
     }
 
     try {
       if (request.method === "GET" && pathname === "/health") {
         const capabilities = getCryptoRegistryCapabilities();
-        return jsonResponse({
-          ok: true,
-          protocol: "STAMP/1.0",
-          default_network: env.DEFAULT_NETWORK || "eip155:84532",
-          default_price_usdc: env.DEFAULT_PRICE_USDC || "50000",
-          ...capabilities,
-        });
+        return jsonResponse(
+          {
+            ok: true,
+            protocol: "STAMP/1.0",
+            default_network: env.DEFAULT_NETWORK || "eip155:84532",
+            default_price_usdc: env.DEFAULT_PRICE_USDC || "50000",
+            active_sig_algs: capabilities.active_sig_algs,
+            active_enc_algs: capabilities.active_enc_algs,
+            disabled_pq_adapters: capabilities.pq_adapters,
+            settlement_required: true,
+          },
+          200,
+          corsHeaders
+        );
       }
 
       if (request.method === "POST" && pathname === "/v1/send") {
-        return await handleSend(request, env);
+        return await handleSend(request, env, corsHeaders);
       }
 
       if (request.method === "GET" && pathname.startsWith("/v1/inbox/")) {
         const handle = decodeURIComponent(pathname.slice("/v1/inbox/".length));
         if (!handle || handle.includes("/")) {
-          return jsonResponse({ error: "invalid_handle", message: "Expected /v1/inbox/:handle." }, 400);
+          return jsonResponse(
+            { error: "invalid_handle", message: "Expected /v1/inbox/:handle." },
+            400,
+            corsHeaders
+          );
         }
-        return await handleListInbox(handle, url, env);
+        return await handleListInbox(request, handle, url, env, corsHeaders);
       }
 
       if (request.method === "POST" && pathname === "/v1/ack") {
-        return await handleAck(request, env);
+        return await handleAck(request, env, corsHeaders);
       }
 
-      return jsonResponse({ error: "not_found", message: `No route for ${request.method} ${pathname}` }, 404);
+      return jsonResponse(
+        { error: "not_found", message: `No route for ${request.method} ${pathname}` },
+        404,
+        corsHeaders
+      );
     } catch (err) {
       console.error(
         JSON.stringify({
@@ -1859,7 +2454,11 @@ export default {
           error: err instanceof Error ? err.message : String(err),
         })
       );
-      return jsonResponse({ error: "internal_error", message: "Internal relay error." }, 500);
+      return jsonResponse(
+        { error: "internal_error", message: "Internal relay error." },
+        500,
+        corsHeaders
+      );
     }
   },
 } satisfies ExportedHandler<Env>;

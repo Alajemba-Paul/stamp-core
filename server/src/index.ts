@@ -25,16 +25,22 @@ function loadConfig(): { config: ServerConfig; port: number; dbPath: string } {
       baseSepoliaUsdcContract: (process.env.BASE_SEPOLIA_USDC_CONTRACT ||
         "0x036CbD53842c5426634e7929541eC2318f3dCF7e") as Address,
       relayPayToAddress: process.env.RELAY_PAY_TO_ADDRESS ?? "",
+      relayFacilitatorPrivateKey: process.env.RELAY_FACILITATOR_PRIVATE_KEY ?? "",
       ownerSigPubkey: process.env.OWNER_SIG_PUBKEY ?? "",
       alchemyRpcUrl: process.env.ALCHEMY_RPC_URL ?? "",
       relayUrl: process.env.RELAY_URL ?? "http://stamp-relay:8787",
-      payDomain: process.env.PAY_DOMAIN ?? "stamp.local",
+      relayGatewayToken: process.env.RELAY_GATEWAY_TOKEN ?? "",
+      payDomain: process.env.PAY_DOMAIN ?? "",
+      allowLocalPayDomain: process.env.ALLOW_LOCAL_PAY_DOMAIN === "true",
       quarantineTtlHours:
         Number.isFinite(quarantineTtlHours) && quarantineTtlHours > 0
           ? quarantineTtlHours
           : 48,
       allowlistSenders: process.env.ALLOWLIST_SENDERS ?? "",
       inboundWebhookSecret: process.env.INBOUND_WEBHOOK_SECRET ?? "",
+      operatorApiToken: process.env.OPERATOR_API_TOKEN ?? "",
+      authservId: process.env.AUTHSERV_ID ?? "",
+      corsOrigins: process.env.CORS_ORIGINS ?? "",
       privyAppId: process.env.PRIVY_APP_ID ?? "",
     },
   };

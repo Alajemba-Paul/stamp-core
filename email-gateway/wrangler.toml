@@ -22,10 +22,25 @@ new_sqlite_classes = ["QuarantineDO"]
 QUARANTINE_TTL_HOURS = "48"
 DEFAULT_NETWORK = "eip155:84532"
 DEFAULT_PRICE_USDC = "50000"
-PAY_DOMAIN = "stamp.local"
+# MUST be set to a real public hostname before production deploy (stamp.local fails closed with 503):
+PAY_DOMAIN = ""
+AUTHSERV_ID = "mx.cloudflare.net"
 RELAY_URL = "https://stamp-relay.paulthepundit.workers.dev"
 ALLOWLIST_SENDERS = ""
 PRIVY_APP_ID = ""
+
+# REQUIRED secrets via `wrangler secret put <NAME>` (or `.dev.vars` locally):
+# - ALCHEMY_RPC_URL                (Base Sepolia/Mainnet JSON-RPC endpoint)
+# - RELAY_PAY_TO_ADDRESS           (non-zero USDC settlement address)
+# - RELAY_FACILITATOR_PRIVATE_KEY  (0x-prefixed 32-byte key for quarantine-only email settlement)
+# - OPERATOR_API_TOKEN             (high-entropy Bearer token for operator GET/DELETE /v1/quarantine/:id)
+#
+# Recommended secrets/vars:
+# - RELAY_GATEWAY_TOKEN            (shared secret sent on X-Stamp-Gateway-Auth when calling RELAY_URL over HTTP)
+# - CORS_ORIGINS                   (comma-separated exact origins allowlist)
+#
+# Strongly preferred when both Workers run on the same Cloudflare account:
+# uncomment [[services]] above to bind RELAY_SERVICE directly instead of public HTTP.
 
 [observability]
 enabled = true

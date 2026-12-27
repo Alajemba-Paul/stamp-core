@@ -65,6 +65,7 @@ export interface CheckoutPageParams {
   settledAt?: number | null;
   privyAppId?: string;
   settleUrl?: string;
+  requiredNonce?: string;
 }
 
 export function renderCheckoutHtml(params: CheckoutPageParams): string {
@@ -80,6 +81,8 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
   const safeAsset = escapeHtml(params.asset);
   const safePayTo = escapeHtml(params.payTo);
   const safeAmount = escapeHtml(params.amountAtomic);
+  const requiredNonce = (params.requiredNonce || `0x${params.envelopeId}`).toLowerCase();
+  const safeRequiredNonce = escapeHtml(requiredNonce);
   const chainId = chainIdForNetwork(params.network);
   const chainCfg = chainConfigForNetwork(params.network);
   const expiresIso = escapeHtml(
@@ -106,6 +109,7 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
   // Escape '<', '>', '&' so untrusted values can never break out of the inline <script> tag.
   const configJson = JSON.stringify({
     envelopeId: params.envelopeId,
+    requiredNonce,
     network: params.network,
     chainId,
     chainIdHex: chainCfg.chainIdHex,
@@ -371,7 +375,7 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
 
     <details id="no-wallet-fallback" class="fallback">
       <summary>No wallet detected? Pay via CLI or Agent</summary>
-      <p>Sign an x402 v2 EIP-3009 <code>TransferWithAuthorization</code> for <span class="mono">${safeAmount}</span> atomic USDC on <span class="mono">${safeNetwork}</span>, Base64-encode the JSON, and POST to:</p>
+      <p>Sign an x402 v2 EIP-3009 <code>TransferWithAuthorization</code> for <span class="mono">${safeAmount}</span> atomic USDC on <span class="mono">${safeNetwork}</span> with nonce <span class="mono">${safeRequiredNonce}</span>, Base64-encode the JSON, and POST to:</p>
       <pre><code>${safeCliCmd}</code></pre>
       <p>${
         privyAppId
@@ -410,12 +414,6 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
         function setStatus(msg, cls) {
           statusEl.textContent = msg;
           statusEl.className = "status" + (cls ? " " + cls : "");
-        }
-
-        function randomNonce32() {
-          const bytes = new Uint8Array(32);
-          crypto.getRandomValues(bytes);
-          return "0x" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
         }
 
         function formatWalletError(err) {
@@ -473,7 +471,7 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
               value: cfg.amountAtomic,
               validAfter: String(nowSec - 60),
               validBefore: String(nowSec + 300),
-              nonce: randomNonce32(),
+              nonce: cfg.requiredNonce,
             };
 
             let paymentSignatureB64 = null;

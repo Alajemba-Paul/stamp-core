@@ -30,10 +30,16 @@ head_sampling_rate = 1
 enabled = true
 head_sampling_rate = 0.1
 
-# Configure secrets via `wrangler secret put <NAME>` (or `.dev.vars` locally):
-# - ALCHEMY_RPC_URL
-# - BASE_SEPOLIA_USDC_CONTRACT
-# - OWNER_SIG_PUBKEY
-# - RELAY_PAY_TO_ADDRESS
+# REQUIRED secrets via `wrangler secret put <NAME>` (or `.dev.vars` locally).
+# Missing any required secret fails closed with HTTP 503:
+# - ALCHEMY_RPC_URL                (Base Sepolia/Mainnet JSON-RPC endpoint)
+# - RELAY_FACILITATOR_PRIVATE_KEY  (0x-prefixed 32-byte key submitting EIP-3009 txs on-chain)
+# - RELAY_PAY_TO_ADDRESS           (non-zero USDC settlement address)
+# - OWNER_SIG_PUBKEY               (32-byte Ed25519 public key for same-owner, inbox read, and ACK)
+#
+# Optional configuration secrets/vars:
+# - BASE_SEPOLIA_USDC_CONTRACT     (defaults to Circle Base Sepolia USDC)
+# - CORS_ORIGINS                   (comma-separated exact origins allowlist; omit to disallow browser CORS)
+# - RELAY_GATEWAY_TOKEN            (shared secret required on X-Stamp-Gateway-Auth for smtp: senders)
 #
 # Run `wrangler types` after changing bindings to keep worker-configuration.d.ts in sync.
