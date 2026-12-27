@@ -63,6 +63,8 @@ export interface CheckoutPageParams {
   expiresAt: number;
   settlementTxHash?: string | null;
   settledAt?: number | null;
+  privyAppId?: string;
+  settleUrl?: string;
 }
 
 export function renderCheckoutHtml(params: CheckoutPageParams): string {
@@ -90,11 +92,18 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
         new Date(params.settledAt).toISOString().replace("T", " ").slice(0, 16) + " UTC"
       )
     : "";
+  const privyAppId = (params.privyAppId ?? "").trim();
+  const safePrivyAppId = escapeHtml(privyAppId);
+  const settleUrl =
+    params.settleUrl?.trim() || `/pay/${params.envelopeId}/settle`;
+  const safeCliCmd = escapeHtml(
+    `curl -X POST "${settleUrl}" \\\n  -H "PAYMENT-SIGNATURE: <BASE64_X402_V2_JSON>"`
+  );
 
   const authBadge = (label: string, passed: boolean) =>
     `<span class="badge ${passed ? "badge-ok" : "badge-fail"}">${escapeHtml(label)}=${passed ? "pass" : "fail"}</span>`;
 
-  // Escape '<' so untrusted values can never break out of the inline <script> tag.
+  // Escape '<', '>', '&' so untrusted values can never break out of the inline <script> tag.
   const configJson = JSON.stringify({
     envelopeId: params.envelopeId,
     network: params.network,
@@ -109,6 +118,7 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
     amountAtomic: params.amountAtomic,
     asset: params.asset,
     payTo: params.payTo,
+    privyAppId,
   })
     .replace(/</g, "\\u003c")
     .replace(/>/g, "\\u003e")
@@ -282,6 +292,34 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       font-size: 12px;
       color: var(--muted);
     }
+    .fallback {
+      margin-top: 14px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      background: rgba(255, 255, 255, 0.02);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .fallback summary {
+      cursor: pointer;
+      color: var(--text);
+      font-weight: 600;
+      user-select: none;
+    }
+    .fallback p { margin: 8px 0 6px; }
+    .fallback pre {
+      margin: 6px 0 8px;
+      padding: 10px;
+      border-radius: 8px;
+      background: #080a0d;
+      border: 1px solid var(--border);
+      color: #c9d4e5;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.45;
+    }
   </style>
 </head>
 <body>
@@ -330,6 +368,17 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
     <div id="status" class="status" role="status" aria-live="polite">
       State: Idle — MetaMask, Coinbase Wallet, Rabby, or Privy hook supported.
     </div>
+
+    <details id="no-wallet-fallback" class="fallback">
+      <summary>No wallet detected? Pay via CLI or Agent</summary>
+      <p>Sign an x402 v2 EIP-3009 <code>TransferWithAuthorization</code> for <span class="mono">${safeAmount}</span> atomic USDC on <span class="mono">${safeNetwork}</span>, Base64-encode the JSON, and POST to:</p>
+      <pre><code>${safeCliCmd}</code></pre>
+      <p>${
+        privyAppId
+          ? `Embedded wallet configured: <strong>Privy App ID</strong> <span class="mono">${safePrivyAppId}</span> (attach <code>window.__STAMP_PRIVY_SIGN__</code>).`
+          : `Optional embedded wallet: set <code>PRIVY_APP_ID</code> in <code>email-gateway/wrangler.toml</code> and attach <code>window.__STAMP_PRIVY_SIGN__</code> to enable Privy signing.`
+      }</p>
+    </details>
 
     <div class="note">
       <strong>x402 v2 · EIP-3009 exact</strong> · Asset <span class="mono">${safeAsset}</span> · Atomic amount <span class="mono">${safeAmount}</span>.<br />
@@ -491,8 +540,10 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
               paymentSignatureB64 = btoa(JSON.stringify(payload));
             } else {
               setStep("idle");
+              const fallbackEl = document.getElementById("no-wallet-fallback");
+              if (fallbackEl) fallbackEl.open = true;
               setStatus(
-                "No injected wallet detected. Open in MetaMask, Coinbase Wallet, Rabby, or connect Privy.",
+                "No injected wallet detected. Open in MetaMask, Coinbase Wallet, Rabby, or use the CLI/agent fallback below.",
                 "err"
               );
               btn.disabled = false;

@@ -8,6 +8,11 @@ import {
   EIP3009_TYPES,
   buildEip3009Domain,
 } from "../src/eip3009";
+import {
+  getCryptoRegistryCapabilities,
+  getEncryptionAdapter,
+  getSignatureAdapter,
+} from "../src/crypto";
 import worker, {
   buildCanonicalAckSigningPayload,
   buildCanonicalEnvelopeSigningPayload,
@@ -749,5 +754,73 @@ describe("STAMP Protocol v1.0 Relay (Sprint 1)", () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("exposes dynamic crypto-agile capabilities in /health and enforces strict PQ adapter stub checks", async () => {
+    const caps = getCryptoRegistryCapabilities();
+    expect(caps.active_sig_algs).toEqual(["ed25519"]);
+    expect(caps.active_enc_algs).toEqual(["x25519-aes256gcm"]);
+    expect(caps.pq_adapters.sig["ml-dsa-65"].status).toBe("pq_feature_disabled");
+    expect(caps.pq_adapters.enc["ml-kem-768"].status).toBe("pq_feature_disabled");
+
+    // ml-dsa-65 rejects invalid FIPS 204 lengths with 400.
+    const mldsa = getSignatureAdapter("ml-dsa-65")!;
+    const badMldsa = await mldsa.verify(new Uint8Array(4), new Uint8Array(10), new Uint8Array(10));
+    expect(badMldsa.ok).toBe(false);
+    expect(badMldsa.status).toBe(400);
+    expect(badMldsa.errorCode).toBe("invalid_pq_parameters");
+
+    // ml-dsa-65 returns explicit 501 pq_feature_disabled on valid FIPS 204 lengths.
+    const validLenMldsa = await mldsa.verify(
+      new Uint8Array(4),
+      new Uint8Array(3309),
+      new Uint8Array(1952)
+    );
+    expect(validLenMldsa.ok).toBe(false);
+    expect(validLenMldsa.status).toBe(501);
+    expect(validLenMldsa.errorCode).toBe("pq_feature_disabled");
+
+    // ml-kem-768 rejects invalid length with 400 and valid 1088B with 501 pq_feature_disabled.
+    const mlkem = getEncryptionAdapter("ml-kem-768")!;
+    const badMlkem = mlkem.validateEnvelopeParams({
+      encapsulatedKeyBytes: new Uint8Array(32),
+      ciphertextBytes: new Uint8Array(16),
+    });
+    expect(badMlkem.ok).toBe(false);
+    expect(badMlkem.status).toBe(400);
+    const validLenMlkem = mlkem.validateEnvelopeParams({
+      encapsulatedKeyBytes: new Uint8Array(1088),
+      ciphertextBytes: new Uint8Array(16),
+    });
+    expect(validLenMlkem.ok).toBe(false);
+    expect(validLenMlkem.status).toBe(501);
+    expect(validLenMlkem.errorCode).toBe("pq_feature_disabled");
+
+    // /health returns dynamic capabilities + CORS headers.
+    const healthResp = await worker.fetch(
+      new Request("https://stamp.local/health"),
+      env as unknown as Env,
+      dummyCtx
+    );
+    expect(healthResp.status).toBe(200);
+    expect(healthResp.headers.get("access-control-allow-origin")).toBe("*");
+    expect(healthResp.headers.get("access-control-expose-headers")).toContain("PAYMENT-RESPONSE");
+    const healthJson = (await healthResp.json()) as {
+      active_sig_algs: string[];
+      active_enc_algs: string[];
+      pq_adapters: { sig: Record<string, { status: string }> };
+    };
+    expect(healthJson.active_sig_algs).toEqual(["ed25519"]);
+    expect(healthJson.active_enc_algs).toEqual(["x25519-aes256gcm"]);
+    expect(healthJson.pq_adapters.sig["ml-dsa-65"].status).toBe("pq_feature_disabled");
+
+    // OPTIONS preflight returns 204 with CORS headers.
+    const optResp = await worker.fetch(
+      new Request("https://stamp.local/v1/send", { method: "OPTIONS" }),
+      env as unknown as Env,
+      dummyCtx
+    );
+    expect(optResp.status).toBe(204);
+    expect(optResp.headers.get("access-control-allow-origin")).toBe("*");
   });
 });

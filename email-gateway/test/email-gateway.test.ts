@@ -602,4 +602,50 @@ describe("STAMP email-gateway (Sprint 2B)", () => {
     expect(breakoutHtml).not.toContain("</script><script>alert(9)</script>");
     expect(breakoutHtml).toContain("\\u003c/script\\u003e");
   });
+
+  it("renders no-wallet CLI fallback with copy-paste curl command, optional PRIVY_APP_ID, and CORS headers", async () => {
+    const envelopeId = "c".repeat(64);
+    const html = renderCheckoutHtml({
+      envelopeId,
+      sender: "alice@example.com",
+      subject: "Quick question",
+      status: "UNPAID_QUARANTINED",
+      amountAtomic: "50000",
+      network: "eip155:84532",
+      asset: DEFAULT_BASE_SEPOLIA_USDC,
+      payTo: TEST_PAY_TO,
+      dkimPass: true,
+      dmarcPass: true,
+      expiresAt: Date.now() + 48 * 60 * 60 * 1000,
+      privyAppId: "cm_privy_test_123",
+      settleUrl: `https://pay.stamp.test/pay/${envelopeId}/settle`,
+    });
+
+    expect(html).toContain("No wallet detected? Pay via CLI or Agent");
+    expect(html).toContain("curl -X POST");
+    expect(html).toContain(`https://pay.stamp.test/pay/${envelopeId}/settle`);
+    expect(html).toContain("PAYMENT-SIGNATURE");
+    expect(html).toContain("cm_privy_test_123");
+    expect(html).toContain('"privyAppId":"cm_privy_test_123"');
+
+    // CORS headers on /health and OPTIONS preflight.
+    const healthResp = await worker.fetch(
+      new Request("https://pay.stamp.test/health"),
+      makeGatewayEnv(),
+      dummyCtx
+    );
+    expect(healthResp.status).toBe(200);
+    expect(healthResp.headers.get("access-control-allow-origin")).toBe("*");
+    expect(healthResp.headers.get("access-control-expose-headers")).toContain("PAYMENT-REQUIRED");
+
+    const optionsResp = await worker.fetch(
+      new Request(`https://pay.stamp.test/pay/${envelopeId}/settle`, {
+        method: "OPTIONS",
+      }),
+      makeGatewayEnv(),
+      dummyCtx
+    );
+    expect(optionsResp.status).toBe(204);
+    expect(optionsResp.headers.get("access-control-allow-origin")).toBe("*");
+  });
 });

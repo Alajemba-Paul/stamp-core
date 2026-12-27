@@ -25,6 +25,7 @@ export interface Env {
   ALLOWLIST_SENDERS?: string;
   ALLOWLIST_JSON?: string;
   GATEWAY_SIG_PUBKEY?: string;
+  PRIVY_APP_ID?: string;
 }
 
 export interface EmailAuthResults {
@@ -869,6 +870,13 @@ export class QuarantineDO extends DurableObject<Env> {
 // Route Handlers
 // ---------------------------------------------------------------------------
 
+const CORS_HEADERS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+  "access-control-allow-headers": "Content-Type, PAYMENT-SIGNATURE",
+  "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+};
+
 function jsonResponse(
   body: unknown,
   status = 200,
@@ -876,7 +884,11 @@ function jsonResponse(
 ): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", ...extraHeaders },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
   });
 }
 
@@ -1123,6 +1135,8 @@ async function handleGetPay(
         dkimPass: record.dkim_pass,
         dmarcPass: record.dmarc_pass,
         expiresAt: record.expires_at,
+        privyAppId: env.PRIVY_APP_ID,
+        settleUrl: new URL(`/pay/${envelopeId}/settle`, request.url).toString(),
       }),
       {
         status: 402,
@@ -1375,6 +1389,10 @@ export default {
   ): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
 
     if (request.method === "GET" && pathname === "/health") {
       return jsonResponse({

@@ -25,6 +25,7 @@ DEFAULT_PRICE_USDC = "50000"
 PAY_DOMAIN = "stamp.local"
 RELAY_URL = "https://stamp-relay.paulthepundit.workers.dev"
 ALLOWLIST_SENDERS = ""
+PRIVY_APP_ID = ""
 
 [observability]
 enabled = true

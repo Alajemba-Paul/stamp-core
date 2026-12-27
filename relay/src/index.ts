@@ -9,6 +9,15 @@ import {
   verifyTransferWithAuthorizationSignature,
   type ParsedEip3009Signature,
 } from "./eip3009";
+import {
+  getCryptoRegistryCapabilities,
+  getEncryptionAdapter,
+  getSignatureAdapter,
+  type EncAlg,
+  type SigAlg,
+} from "./crypto";
+
+export type { SigAlg, EncAlg };
 
 export interface Env {
   INBOX_DO: DurableObjectNamespace<InboxDO>;
@@ -22,8 +31,6 @@ export interface Env {
   RELAY_FACILITATOR_PRIVATE_KEY?: string;
 }
 
-export type SigAlg = "ed25519" | "ml-dsa-65";
-export type EncAlg = "x25519-aes256gcm" | "ml-kem-768" | "ml-kem-768-aes256gcm";
 export type EnvelopeType = "peer_handoff" | "external_dm";
 export type TrustLevel = "owner_verified" | "untrusted_external";
 export type PaymentLockStatus = "PENDING" | "CONFIRMED" | "REVERTED";
@@ -365,71 +372,34 @@ function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Crypto-Agile Signature Verification Registry
+// Crypto-Agile Signature Verification Registry (delegates to ./crypto)
 // ---------------------------------------------------------------------------
-
-type SignatureVerifier = (
-  message: Uint8Array,
-  signature: Uint8Array,
-  publicKey: Uint8Array
-) => Promise<boolean>;
-
-async function verifyEd25519(
-  message: Uint8Array,
-  signature: Uint8Array,
-  publicKey: Uint8Array
-): Promise<boolean> {
-  if (publicKey.byteLength !== 32 || signature.byteLength !== 64) {
-    return false;
-  }
-  const key = await crypto.subtle.importKey(
-    "raw",
-    toArrayBuffer(publicKey),
-    { name: "Ed25519" },
-    false,
-    ["verify"]
-  );
-  return crypto.subtle.verify(
-    "Ed25519",
-    key,
-    toArrayBuffer(signature),
-    toArrayBuffer(message)
-  );
-}
-
-const SIGNATURE_VERIFIERS: Partial<Record<SigAlg, SignatureVerifier>> = {
-  ed25519: verifyEd25519,
-  // Drop-in slot for post-quantum adapter in a future sprint:
-  // "ml-dsa-65": verifyMlDsa65,
-};
 
 async function verifySignature(
   sigAlg: SigAlg,
   canonicalMessage: string,
   signatureEncoded: string,
   pubkeyEncoded: string
-): Promise<{ ok: boolean; status?: number; error?: string }> {
-  const verifier = SIGNATURE_VERIFIERS[sigAlg];
-  if (!verifier) {
+): Promise<{ ok: boolean; status?: number; errorCode?: string; error?: string }> {
+  const adapter = getSignatureAdapter(sigAlg);
+  if (!adapter) {
     return {
       ok: false,
       status: 501,
-      error: `Signature algorithm '${sigAlg}' adapter is not yet installed on this relay.`,
+      errorCode: "unsupported_sig_alg",
+      error: `Signature algorithm '${sigAlg}' adapter is not installed on this relay.`,
     };
   }
   try {
     const pubkeyBytes = decodeFlexibleBytes(pubkeyEncoded);
     const sigBytes = decodeFlexibleBytes(signatureEncoded);
     const msgBytes = TEXT_ENCODER.encode(canonicalMessage);
-    const valid = await verifier(msgBytes, sigBytes, pubkeyBytes);
-    if (!valid) {
-      return { ok: false, status: 403, error: "Invalid cryptographic signature." };
-    }
-    return { ok: true };
+    return await adapter.verify(msgBytes, sigBytes, pubkeyBytes);
   } catch (err) {
     return {
       ok: false,
       status: 400,
+      errorCode: "malformed_crypto_encoding",
       error: `Malformed key or signature encoding: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
@@ -1318,6 +1288,13 @@ export class InboxDO extends DurableObject<Env> {
 // HTTP Route Handlers
 // ---------------------------------------------------------------------------
 
+const CORS_HEADERS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+  "access-control-allow-headers": "Content-Type, PAYMENT-SIGNATURE",
+  "access-control-expose-headers": "PAYMENT-REQUIRED, PAYMENT-RESPONSE",
+};
+
 function jsonResponse(
   body: unknown,
   status = 200,
@@ -1327,6 +1304,7 @@ function jsonResponse(
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
+      ...CORS_HEADERS,
       ...extraHeaders,
     },
   });
@@ -1346,6 +1324,44 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
   }
 
   const envelope = validation.envelope;
+
+  // Validate encryption/KEM adapter via crypto-agile registry.
+  const encAdapter = getEncryptionAdapter(envelope.enc_alg);
+  if (!encAdapter) {
+    return jsonResponse(
+      {
+        error: "unsupported_enc_alg",
+        message: `Encryption algorithm '${envelope.enc_alg}' adapter is not installed on this relay.`,
+      },
+      501
+    );
+  }
+  try {
+    const encCheck = encAdapter.validateEnvelopeParams({
+      ephemeralPubkeyBytes: envelope.ephemeral_pubkey
+        ? decodeFlexibleBytes(envelope.ephemeral_pubkey)
+        : undefined,
+      encapsulatedKeyBytes: envelope.encapsulated_key
+        ? decodeFlexibleBytes(envelope.encapsulated_key)
+        : undefined,
+      ciphertextBytes: base64ToBytes(envelope.ciphertext),
+    });
+    if (!encCheck.ok) {
+      return jsonResponse(
+        { error: encCheck.errorCode ?? "invalid_enc_params", message: encCheck.error },
+        encCheck.status ?? 400
+      );
+    }
+  } catch (err) {
+    return jsonResponse(
+      {
+        error: "malformed_crypto_encoding",
+        message: `Malformed encryption key encoding: ${err instanceof Error ? err.message : String(err)}`,
+      },
+      400
+    );
+  }
+
   const canonicalPayload = buildCanonicalEnvelopeSigningPayload(envelope);
   const inboxStub = env.INBOX_DO.getByName(`inbox:${envelope.recipient_handle}`);
 
@@ -1391,7 +1407,7 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
     );
     if (!sigCheck.ok) {
       return jsonResponse(
-        { error: "invalid_signature", message: sigCheck.error },
+        { error: sigCheck.errorCode ?? "invalid_signature", message: sigCheck.error },
         sigCheck.status ?? 403
       );
     }
@@ -1433,7 +1449,7 @@ async function handleSend(request: Request, env: Env): Promise<Response> {
   );
   if (!senderSigCheck.ok) {
     return jsonResponse(
-      { error: "invalid_signature", message: senderSigCheck.error },
+      { error: senderSigCheck.errorCode ?? "invalid_signature", message: senderSigCheck.error },
       senderSigCheck.status ?? 403
     );
   }
@@ -1762,7 +1778,7 @@ async function handleAck(request: Request, env: Env): Promise<Response> {
   );
   if (!sigCheck.ok) {
     return jsonResponse(
-      { error: "invalid_signature", message: sigCheck.error },
+      { error: sigCheck.errorCode ?? "invalid_signature", message: sigCheck.error },
       sigCheck.status ?? 403
     );
   }
@@ -1801,15 +1817,19 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
     try {
       if (request.method === "GET" && pathname === "/health") {
+        const capabilities = getCryptoRegistryCapabilities();
         return jsonResponse({
           ok: true,
           protocol: "STAMP/1.0",
           default_network: env.DEFAULT_NETWORK || "eip155:84532",
           default_price_usdc: env.DEFAULT_PRICE_USDC || "50000",
-          supported_sig_algs: Array.from(SUPPORTED_SIG_ALGS),
-          supported_enc_algs: Array.from(SUPPORTED_ENC_ALGS),
+          ...capabilities,
         });
       }
 
