@@ -19,6 +19,7 @@ import worker, {
   type Env,
   type QuarantineDO,
 } from "../src/index";
+import { renderCheckoutHtml } from "../src/checkout";
 
 const TEST_PAYER_ACCOUNT = privateKeyToAccount(
   "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -432,6 +433,25 @@ describe("STAMP email-gateway (Sprint 2B)", () => {
     expect(payJson.pay_url).toBe(`https://pay.stamp.test/pay/${envelopeId}`);
     expect(payJson.status).toBe("UNPAID_QUARANTINED");
 
+    // GET /pay/:envelope_id with Accept: text/html returns 402 + PAYMENT-REQUIRED + responsive HTML checkout.
+    const htmlResp = await worker.fetch(
+      new Request(`https://pay.stamp.test/pay/${envelopeId}`, {
+        headers: { Accept: "text/html" },
+      }),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(htmlResp.status).toBe(402);
+    expect(htmlResp.headers.get("PAYMENT-REQUIRED")).toBeTruthy();
+    expect(htmlResp.headers.get("content-type")).toContain("text/html");
+    expect(htmlResp.headers.get("content-security-policy")).toContain("default-src 'none'");
+    const htmlBody = await htmlResp.text();
+    expect(htmlBody).toContain("$0.05");
+    expect(htmlBody).toContain("Base Sepolia");
+    expect(htmlBody).toContain("stranger@outside.example");
+    expect(htmlBody).toContain("Business pitch");
+    expect(htmlBody).toContain("window.__STAMP_PRIVY_SIGN__");
+
     // POST /pay/:envelope_id/settle with valid EIP-3009 signature releases email to relay/.
     const paymentHeader = await makeSignedEip3009Header(("0x" + "77".repeat(32)) as Hex);
     const settleResp = await worker.fetch(
@@ -455,6 +475,17 @@ describe("STAMP email-gateway (Sprint 2B)", () => {
 
     expect(relayCalls.length).toBe(1);
     expect(relayCalls[0].paymentHeader).toBe(paymentHeader);
+
+    // GET /pay/:envelope_id with Accept: text/html after settlement returns 200 Message Released.
+    const settledHtmlResp = await worker.fetch(
+      new Request(`https://pay.stamp.test/pay/${envelopeId}`, {
+        headers: { Accept: "text/html" },
+      }),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(settledHtmlResp.status).toBe(200);
+    expect(await settledHtmlResp.text()).toContain("Message Released");
 
     // Verify QuarantineDO marked SETTLED and hot body/attachments cleared.
     const settledRecord = await runInDurableObject(stub, (instance) =>
@@ -511,5 +542,25 @@ describe("STAMP email-gateway (Sprint 2B)", () => {
     }));
     expect(counts.entries).toBe(0);
     expect(counts.attachments).toBe(0);
+  });
+
+  it("escapes untrusted HTML in sender and subject on the checkout page", () => {
+    const html = renderCheckoutHtml({
+      envelopeId: "a".repeat(64),
+      sender: `evil@x.test"><script>alert(1)</script>`,
+      subject: `<img src=x onerror=alert(2)>`,
+      status: "UNPAID_QUARANTINED",
+      amountAtomic: "50000",
+      network: "eip155:84532",
+      asset: DEFAULT_BASE_SEPOLIA_USDC,
+      payTo: TEST_PAY_TO,
+      dkimPass: true,
+      dmarcPass: true,
+      expiresAt: Date.now() + 48 * 60 * 60 * 1000,
+    });
+    expect(html).not.toContain("<script>alert(1)</script>");
+    expect(html).not.toContain("<img src=x onerror=alert(2)>");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).toContain("&lt;img src=x onerror=alert(2)&gt;");
   });
 });

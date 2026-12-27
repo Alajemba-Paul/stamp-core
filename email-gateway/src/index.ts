@@ -9,6 +9,7 @@ import {
   parseEip3009Signature,
   verifyTransferWithAuthorizationSignature,
 } from "../../relay/src/eip3009";
+import { renderCheckoutHtml } from "./checkout";
 
 export interface Env {
   QUARANTINE_DO: DurableObjectNamespace<QuarantineDO>;
@@ -1054,7 +1055,45 @@ async function handleGetPay(
     return jsonResponse({ error: "not_found", message: "Quarantined email not found or expired." }, 404);
   }
 
+  const wantsHtml = (request.headers.get("accept") ?? "").includes("text/html");
+  const network = env.DEFAULT_NETWORK || "eip155:84532";
+  const amountAtomic = env.DEFAULT_PRICE_USDC || "50000";
+  const asset = getUsdcContractForNetwork(
+    network,
+    network === "eip155:84532" ? env.BASE_SEPOLIA_USDC_CONTRACT : undefined
+  );
+  const payTo = env.RELAY_PAY_TO_ADDRESS || ZERO_ADDRESS;
+  const cspHeader =
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'";
+
   if (record.payment_status === "SETTLED") {
+    if (wantsHtml) {
+      return new Response(
+        renderCheckoutHtml({
+          envelopeId,
+          sender: record.from_address ?? record.mail_from,
+          subject: record.subject,
+          status: "SETTLED",
+          amountAtomic,
+          network,
+          asset,
+          payTo,
+          dkimPass: record.dkim_pass,
+          dmarcPass: record.dmarc_pass,
+          expiresAt: record.expires_at,
+          settlementTxHash: record.settlement_tx_hash,
+          settledAt: record.settled_at,
+        }),
+        {
+          status: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "content-security-policy": cspHeader,
+          },
+        }
+      );
+    }
+
     return jsonResponse({
       ok: true,
       envelope_id: envelopeId,
@@ -1069,6 +1108,32 @@ async function handleGetPay(
     env,
     request.url
   );
+
+  if (wantsHtml) {
+    return new Response(
+      renderCheckoutHtml({
+        envelopeId,
+        sender: record.from_address ?? record.mail_from,
+        subject: record.subject,
+        status: "UNPAID_QUARANTINED",
+        amountAtomic,
+        network,
+        asset,
+        payTo,
+        dkimPass: record.dkim_pass,
+        dmarcPass: record.dmarc_pass,
+        expiresAt: record.expires_at,
+      }),
+      {
+        status: 402,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": cspHeader,
+          "PAYMENT-REQUIRED": headerBase64,
+        },
+      }
+    );
+  }
 
   return jsonResponse(
     {

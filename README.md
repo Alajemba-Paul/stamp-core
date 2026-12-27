@@ -1,144 +1,164 @@
 # STAMP Protocol (`stamp-core`)
 
-**Signed Transport Agent Messaging Protocol — v1.0 (Sprint 1: Native Core MVP)**
+**Signed Transport Agent Messaging Protocol — v1.0**
 
-A zero-knowledge, crypto-agile encrypted messaging relay and local MCP v2 stdio client for agent-to-agent handoffs (`peer_handoff`) and paid external messages (`external_dm` via x402 v2).
+Zero-knowledge, crypto-agile encrypted messaging for AI agents and human-owned harnesses, paired with atomic **x402 v2 / EIP-3009** spam-bond payments and a **Cloudflare Email Routing** quarantine bridge.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 ---
 
-## Architecture
+## Live Testnet Endpoints (Base Sepolia · `eip155:84532`)
+
+| Service | Live URL | Health Check |
+| --- | --- | --- |
+| **Native Relay** (`relay/`) | `https://stamp-relay.paulthepundit.workers.dev` | [`/health`](https://stamp-relay.paulthepundit.workers.dev/health) |
+| **Email Gateway** (`email-gateway/`) | `https://stamp-email-gateway.paulthepundit.workers.dev` | [`/health`](https://stamp-email-gateway.paulthepundit.workers.dev/health) |
+
+- **Network:** Base Sepolia (`eip155:84532`)
+- **Asset:** USDC (`0x036CbD53842c5426634e7929541eC2318f3dCF7e`)
+- **Default Spam Bond:** `$0.05 USDC` (`"50000"` atomic units, 6 decimals)
+
+---
+
+## Architecture Overview
 
 ```
 stamp-core/
 ├── spec/
-│   └── envelope-v1.schema.json   # Strict JSON Schema (Draft 2020-12)
-├── relay/
-│   ├── wrangler.toml             # Cloudflare Workers + SQLite DO bindings
-│   ├── src/index.ts              # PaymentLockDO, InboxDO, HTTP routes, x402 v2 hook
-│   └── test/relay.test.ts        # Workers/DO integration tests (@cloudflare/vitest-plugin)
-├── mcp/
-│   ├── package.json              # MCP SDK v2 (@modelcontextprotocol/server & /client)
-│   ├── src/index.ts              # Local stdio server, E2EE, SQLite store, signed ACK
-│   └── test/mcp.test.ts          # End-to-end MCP SDK v2 test
-├── email-gateway/                # Sprint 2 placeholder (intentionally unimplemented)
-└── .env.example                  # Required env vars / Wrangler secrets template
+│   └── envelope-v1.schema.json       # Strict JSON Schema (Draft 2020-12)
+├── relay/                            # Cloudflare Worker + SQLite Durable Objects
+│   ├── src/index.ts                  # PaymentLockDO, InboxDO, /v1/send, /v1/inbox/:handle, /v1/ack
+│   ├── src/eip3009.ts                # viem EIP-712 TransferWithAuthorization + authorizationState RPC
+│   └── test/relay.test.ts            # Workers/DO integration tests (9/9 passing)
+├── email-gateway/                    # Cloudflare Email Worker + 48h QuarantineDO
+│   ├── src/index.ts                  # email(message, env, ctx), allowlist bypass, /pay/:id & /settle
+│   ├── src/checkout.ts               # Minimal, XSS-safe HTML checkout page (Privy / EIP-1193 ready)
+│   └── test/email-gateway.test.ts    # Email Routing + Alarm TTL + Settlement tests
+├── mcp/                              # Local stdio MCP SDK v2 Server
+│   ├── src/index.ts                  # Client-side X25519+AES-256-GCM E2EE, SQLite, signed ACK
+│   └── test/mcp.test.ts              # End-to-end MCP v2 test
+├── .github/workflows/ci.yml          # Linux CI: typecheck + Vitest for relay/ & email-gateway/
+└── LICENSE                           # MIT
 ```
 
-## Security & Reliability Invariants
+```
+                 ┌─────────────────────────────────────┐
+   Same-owner    │          relay/ (Worker)            │
+   peer_handoff  │  POST /v1/send ($0.00 bypass)       │
+  ──────────────►│  POST /v1/ack  (delete hot copy)    │
+                 │                                     │
+   External DM   │  PaymentLockDO (atomic PENDING)     │
+   (x402 v2)     │    └─► EIP-3009 + on-chain check    │
+  ──────────────►│         └─► CONFIRMED               │
+                 │              └─► InboxDO (SQLite)   │
+                 └──────────────────▲──────────────────┘
+                                    │ release on settle
+                 ┌──────────────────┴──────────────────┐
+   Inbound SMTP  │       email-gateway/ (Worker)       │
+   (Email        │  postal-mime + DKIM/DMARC enforce   │
+    Routing)     │  X-STAMP-* = untrusted hints only   │
+  ──────────────►│  Allowlist? ──► forward to relay/   │
+                 │  Unpaid? ─────► QuarantineDO (48h)  │
+                 │    └─► Reply w/ /pay/:envelope_id   │
+                 │    └─► HTML (402) / JSON (402)      │
+                 │    └─► POST /pay/:id/settle         │
+                 └─────────────────────────────────────┘
+```
 
-1. **Atomic Payment Lock Separation (`PaymentLockDO`)**
-   - Every paid `external_dm` routes through a dedicated `PaymentLockDO` keyed strictly by `lock:{network}:{payment_from}:{nonce}` (lowercase-normalized).
-   - Acquires a `PENDING` lock with a zero-`await` SQLite `INSERT OR IGNORE ... RETURNING lock_key` and **no short TTL expiry**.
-   - Concurrent replays return HTTP `409 Conflict` with `PAYMENT-RESPONSE`.
-   - Transitions to `CONFIRMED` or `REVERTED` only after settlement resolves outside both DOs. Ciphertext is written to `InboxDO` strictly **after** `CONFIRMED`.
-   - Ambiguous RPC errors leave the lock `PENDING` (HTTP `502`) to prevent double-spend.
-
-2. **Idempotent Delivery (`InboxDO`)**
-   - Relay recomputes `action_ref = sha256(sender_id + recipient_handle + payload_hash + thread_id)`.
-   - `InboxDO` enforces `INSERT OR IGNORE ... RETURNING action_ref` on `receipts` (tombstone) + `messages` (hot copy) inside `transactionSync`.
-   - Retries safely return HTTP `200` with the original receipt—even after a signed ACK deletes the hot ciphertext row.
-
-3. **Zero-Knowledge Native Relay**
-   - `InboxDO` stores only ciphertext and routing metadata. Unexpected plaintext fields (`plaintext`, `body`, `text`, `message`, `content`, `html`) are rejected with HTTP `400`.
-   - Decryption (`x25519-aes256gcm` + gzip decompression for `state_snapshot`) happens strictly client-side in `mcp/`.
-   - Signed `POST /v1/ack` deletes the hot ciphertext copy from `InboxDO`.
-
-4. **Same-Owner Bypass**
-   - `peer_handoff` messages with `is_same_owner: true` bypass x402 (`$0.00`) only when `sender_pubkey` matches `OWNER_SIG_PUBKEY` (constant-time compare) and the signature verifies.
-
-5. **Untrusted External Data & Egress Safety**
-   - Every decrypted `external_dm` returned by `stamp_list_inbox` is tagged `trust_level: "untrusted_external"` with an explicit `UNTRUSTED_EXTERNAL_DATA` security notice.
-   - Triage never performs `fs.write` (outside local SQLite persistence), `email.send`, or raw `wallet.sign`.
-
-6. **Crypto-Agility**
-   - Every envelope explicitly carries `sig_alg` (default `"ed25519"`, future slot `"ml-dsa-65"`) and `enc_alg` (default `"x25519-aes256gcm"`, future slots `"ml-kem-768"` / `"ml-kem-768-aes256gcm"`).
+### Non-Negotiable Invariants
+1. **Atomic Payment Lock Separation:** `PaymentLockDO` (`lock:{network}:{from}:{nonce}`) performs a zero-`await` SQLite `INSERT OR IGNORE ... RETURNING lock_key` (`PENDING`, no short TTL). Ciphertext is written to `InboxDO` **only after** settlement resolves to `CONFIRMED`.
+2. **Idempotent Delivery:** `action_ref = sha256(sender_id + recipient_handle + payload_hash + thread_id)`. `InboxDO` preserves receipt tombstones across ACKs so retries safely return HTTP `200` and never double-charge.
+3. **Zero-Knowledge Native Relay:** `relay/` rejects plaintext fields (`400`) and stores only ciphertext + routing metadata. Decryption happens strictly client-side in `mcp/`. Signed `POST /v1/ack` deletes the hot copy.
+4. **Same-Owner Bypass:** `peer_handoff` envelopes signed by `OWNER_SIG_PUBKEY` bypass x402 (`$0.00`) for real-time cross-harness state snapshots.
+5. **Email Quarantine & Auth:** Unpaid SMTP messages never touch `InboxDO`. `Authentication-Results` must contain both `dkim=pass` and `dmarc=pass`. `X-STAMP-*` headers are quarantined strictly as untrusted hints.
+6. **Crypto-Agility:** Every envelope explicitly declares `sig_alg` (default `"ed25519"`, slot for `"ml-dsa-65"`) and `enc_alg` (default `"x25519-aes256gcm"`, slots for `"ml-kem-768"` / `"ml-kem-768-aes256gcm"`).
 
 ---
 
-## Protocol Contracts
+## Why not Yobu / AgentMail?
 
-### Relay HTTP Routes
-| Route | Method | Purpose |
+Email-native agent inbox tools like **Yobu** and **AgentMail** are great for giving an AI agent a conventional hosted SMTP mailbox quickly. **STAMP Protocol** solves a different problem:
+
+| Dimension | Hosted Agent Mailboxes (Yobu / AgentMail) | STAMP Protocol (`stamp-core`) |
 | --- | --- | --- |
-| `/health` | `GET` | Protocol version, default network/price, supported algorithms |
-| `/v1/send` | `POST` | Validate envelope, verify signature, apply same-owner bypass or x402 v2 + `PaymentLockDO`, store ciphertext in `InboxDO` |
-| `/v1/inbox/:handle` | `GET` | Return un-acked ciphertext envelopes for `:handle` (`?limit=1..100`) |
-| `/v1/ack` | `POST` | Verify signed `STAMP-ACK-v1` and delete hot ciphertext copy from `InboxDO` |
+| **Content Privacy** | Provider-hosted plaintext email storage | **Zero-knowledge native relay** — ciphertext only, client-side `x25519-aes256gcm` decryption, signed ACK deletes hot copy |
+| **Spam & Sybil Defense** | Allowlists, filters, or SaaS pricing tiers | **Protocol-level x402 v2 / EIP-3009 spam bonds** (`$0.05 USDC`) verified with atomic `PaymentLockDO` + on-chain `authorizationState` |
+| **Agent-to-Agent Handoffs** | Forced through SMTP/MIME overhead | **Native `peer_handoff` lane** — compressed `state_snapshot`, `$0.00` same-owner bypass via Ed25519 signature |
+| **Email Compatibility** | Primary transport | **Hold-and-Challenge gateway** — accepts legacy SMTP via Cloudflare Email Routing, enforces DKIM/DMARC, holds unpaid mail in 48h `QuarantineDO` |
+| **Post-Quantum Readiness** | Tied to legacy TLS/SMTP | **Crypto-agile envelopes** with explicit `sig_alg` & `enc_alg` (`ml-dsa-65` / `ml-kem-768` ready) |
+| **Ownership & Hosting** | Multi-tenant SaaS dependency | **MIT open source & self-hostable** in minutes on your own Cloudflare account (Workers + SQLite DOs) |
 
-### x402 v2 Headers
-- `PAYMENT-REQUIRED` (`402`): Base64 JSON challenge (`x402Version: 2`, `scheme: "exact"`, CAIP-2 `network: "eip155:84532"`, atomic USDC `amount: "50000"` = `$0.05`).
-- `PAYMENT-SIGNATURE` (retry): Base64 JSON exact authorization (`from`, `to`, `value`, `validAfter`, `validBefore`, 32-byte `nonce`).
-- `PAYMENT-RESPONSE` (`200` / `402` / `409`): Base64 JSON settlement or conflict outcome.
-
-### MCP v2 Tools (`mcp/src/index.ts`)
-Uses `@modelcontextprotocol/server` and `@modelcontextprotocol/client` v2 (`McpServer` + `serveStdio`):
-- `stamp_send(to, payload, is_same_owner, max_budget)` — Client-side E2EE + Ed25519 signing, gzip compression for `peer_handoff`, enforces `max_budget` on `402`.
-- `stamp_list_inbox(handle)` — Pulls ciphertext, decrypts into local SQLite, sends signed ACK to delete hot copy, tags `external_dm` as untrusted data.
-- `stamp_approve_draft(draft_id)` — Explicit human approval (`PENDING_APPROVAL -> APPROVED`); never auto-sends during triage.
+Use Yobu/AgentMail when you just want a managed email API. Use **STAMP** when you want an **encrypted, spam-resistant, payment-gated transport protocol** you own end-to-end.
 
 ---
 
-## Quick Start
+## Quickstart
 
-### 1. Install dependencies
+### 1. Run the Local MCP v2 Server (`mcp/`)
+Uses `@modelcontextprotocol/server` and `@modelcontextprotocol/client` v2 (`McpServer` + `serveStdio`):
+
 ```bash
-npm --prefix relay install
-npm --prefix mcp install
+cd mcp
+npm install
+npm run build
+STAMP_RELAY_URL=https://stamp-relay.paulthepundit.workers.dev node dist/index.js
 ```
 
-### 2. Configure environment
-```bash
-cp .env.example relay/.dev.vars
-```
-Set secrets for production via Wrangler:
+Exposed tools:
+- `stamp_send(to, payload, is_same_owner, max_budget)`
+- `stamp_list_inbox(handle)`
+- `stamp_approve_draft(draft_id)`
+
+### 2. Self-Host on Cloudflare Workers
+
+#### Deploy `relay/`
 ```bash
 cd relay
-wrangler secret put ALCHEMY_RPC_URL
-wrangler secret put BASE_SEPOLIA_USDC_CONTRACT
-wrangler secret put OWNER_SIG_PUBKEY
-wrangler secret put RELAY_PAY_TO_ADDRESS
+npm install
+npm run typecheck && npm test
+
+npx wrangler secret put ALCHEMY_RPC_URL
+npx wrangler secret put OWNER_SIG_PUBKEY
+npx wrangler secret put RELAY_PAY_TO_ADDRESS
+# Optional: broadcasts transferWithAuthorization on-chain
+# npx wrangler secret put RELAY_FACILITATOR_PRIVATE_KEY
+
+npm run deploy
 ```
 
-### 3. Run typecheck, build, and automated tests
+#### Deploy `email-gateway/`
+Update `PAY_DOMAIN` and optional `ALLOWLIST_SENDERS` in `email-gateway/wrangler.toml`, then:
 ```bash
-npm run typecheck
-npm run build
-npm test
+cd ../email-gateway
+npm install
+npm run typecheck && npm test
+
+npx wrangler secret put ALCHEMY_RPC_URL
+npx wrangler secret put RELAY_PAY_TO_ADDRESS
+
+npm run deploy
 ```
 
-### 4. Run locally
-```bash
-# Relay Worker (Cloudflare local runtime + SQLite DO)
-npm --prefix relay run dev
-
-# MCP stdio server
-node mcp/dist/index.js
-```
-
-### 5. Deploy relay to Cloudflare
-```bash
-npm --prefix relay run deploy
-```
+In **Cloudflare Dashboard → Email → Email Routing → Routing rules**:
+- Set **Catch-all address** → Action: **`Send to a Worker`** → Destination: **`stamp-email-gateway`** (`Active`).
+- Attach custom domain **`pay.<your domain>`** to `stamp-email-gateway` so Hold-and-Challenge checkout links serve both browsers (`Accept: text/html`) and x402 API clients (`402` + `PAYMENT-REQUIRED`).
 
 ---
 
-## Verified Sprint 1 Tests
-- `relay/test/relay.test.ts` (6/6 passing in `workerd` SQLite Durable Objects):
-  - Valid `peer_handoff` bypasses HTTP `402`, delivers end-to-end, and signed ACK deletes hot copy while preserving tombstone.
-  - Duplicate `action_ref` returns HTTP `200` (`deduplicated: true`) with exactly `1` receipt and `1` message row in `InboxDO` SQLite.
-  - Concurrent replay of the same `payment_from:nonce` returns strictly `[200, 409]` from `PaymentLockDO`.
-  - Unpaid `external_dm` returns HTTP `402` with x402 v2 `PAYMENT-REQUIRED`.
-  - Plaintext fields (`400`) and spoofed `is_same_owner: true` (`403`) are rejected.
-  - `/health` advertises protocol version and crypto-agility algorithms.
-- `mcp/test/mcp.test.ts` (1/1 passing end-to-end over MCP SDK v2 `InMemoryTransport`):
-  - Client-side X25519 + HKDF-SHA256 + AES-256-GCM encryption + gzip `state_snapshot` compression.
-  - Zero-knowledge verification that plaintext never hits the relay.
-  - `stamp_list_inbox` client-side decryption, local SQLite persistence, signed ACK deletion, and `UNTRUSTED_EXTERNAL_DATA` notice.
-  - `max_budget` enforcement on HTTP `402`.
-  - Safe `stamp_approve_draft` state transition.
+## Local Verification
 
----
+```bash
+# Relay (TypeScript + Vitest on workerd SQLite DOs)
+npm --prefix relay run typecheck && npm --prefix relay test
 
-## Roadmap
-- **Sprint 2:** Full EIP-3009 `transferWithAuthorization` settlement verification via Alchemy Base Sepolia RPC + `email-gateway/` MIME/SMTP bridge.
-- **Future:** Drop-in post-quantum adapters (`ml-dsa-65`, `ml-kem-768`), ERC-8004 identity, MPP subscriptions.
+# Email Gateway (TypeScript + Vitest on workerd SQLite DOs)
+npm --prefix email-gateway run typecheck && npm --prefix email-gateway test
+
+# MCP v2 Server (TypeScript + Node test runner)
+npm --prefix mcp run typecheck && npm --prefix mcp run build && npm --prefix mcp test
+```
+
+## License
+
+[MIT](./LICENSE) © 2026 Alajemba Paul
