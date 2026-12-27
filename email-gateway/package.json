@@ -12,7 +12,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "postal-mime": "^4.3.0"
+    "postal-mime": "^4.3.0",
+    "viem": "^2.58.15"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.13.2",

@@ -3,7 +3,8 @@ main = "src/index.ts"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
 
-# Intentionally isolated from InboxDO: unpaid inbound SMTP emails NEVER touch InboxDO.
+# Dedicated SQLite Durable Object for unpaid inbound email quarantine (48h TTL alarm).
+# Unpaid emails never touch InboxDO.
 [[durable_objects.bindings]]
 name = "QUARANTINE_DO"
 class_name = "QuarantineDO"
@@ -12,10 +13,18 @@ class_name = "QuarantineDO"
 tag = "v1"
 new_sqlite_classes = ["QuarantineDO"]
 
+# Optional Cloudflare Service Binding to stamp-relay (uncomment when deploying together):
+# [[services]]
+# binding = "RELAY_SERVICE"
+# service = "stamp-relay"
+
 [vars]
 QUARANTINE_TTL_HOURS = "48"
 DEFAULT_NETWORK = "eip155:84532"
 DEFAULT_PRICE_USDC = "50000"
+PAY_DOMAIN = "stamp.local"
+RELAY_URL = "https://stamp-relay.paulthepundit.workers.dev"
+ALLOWLIST_SENDERS = ""
 
 [observability]
 enabled = true
