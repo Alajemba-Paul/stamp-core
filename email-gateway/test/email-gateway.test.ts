@@ -544,7 +544,7 @@ describe("STAMP email-gateway (Sprint 2B)", () => {
     expect(counts.attachments).toBe(0);
   });
 
-  it("escapes untrusted HTML in sender and subject on the checkout page", () => {
+  it("escapes untrusted HTML and embeds exact Base Sepolia EIP-3009 wallet config and UI states", () => {
     const html = renderCheckoutHtml({
       envelopeId: "a".repeat(64),
       sender: `evil@x.test"><script>alert(1)</script>`,
@@ -558,9 +558,48 @@ describe("STAMP email-gateway (Sprint 2B)", () => {
       dmarcPass: true,
       expiresAt: Date.now() + 48 * 60 * 60 * 1000,
     });
+    // Zero unescaped HTML injection.
     expect(html).not.toContain("<script>alert(1)</script>");
     expect(html).not.toContain("<img src=x onerror=alert(2)>");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).toContain("&lt;img src=x onerror=alert(2)&gt;");
+
+    // Exact Base Sepolia EIP-3009 config matching relay/src/eip3009.ts.
+    expect(html).toContain(DEFAULT_BASE_SEPOLIA_USDC);
+    expect(html).toContain('"chainId":84532');
+    expect(html).toContain('"chainIdHex":"0x14a34"');
+    expect(html).toContain('"domainName":"USDC"');
+    expect(html).toContain('"domainVersion":"2"');
+
+    // Injected EIP-1193 wallet & network switch flow.
+    expect(html).toContain("eth_requestAccounts");
+    expect(html).toContain("wallet_switchEthereumChain");
+    expect(html).toContain("wallet_addEthereumChain");
+    expect(html).toContain("eth_signTypedData_v4");
+    expect(html).toContain("PAYMENT-SIGNATURE");
+
+    // Required UI progress states.
+    expect(html).toContain(">Idle<");
+    expect(html).toContain(">Connecting<");
+    expect(html).toContain(">Signing<");
+    expect(html).toContain(">Settling<");
+    expect(html).toContain(">Delivered!<");
+
+    // Verify script tag breakout escaping inside embedded JSON config.
+    const breakoutHtml = renderCheckoutHtml({
+      envelopeId: "b".repeat(64),
+      sender: "s@example.com",
+      subject: "ok",
+      status: "UNPAID_QUARANTINED",
+      amountAtomic: "50000",
+      network: "eip155:84532",
+      asset: DEFAULT_BASE_SEPOLIA_USDC,
+      payTo: `0x0000</script><script>alert(9)</script>` as Address,
+      dkimPass: true,
+      dmarcPass: true,
+      expiresAt: Date.now() + 48 * 60 * 60 * 1000,
+    });
+    expect(breakoutHtml).not.toContain("</script><script>alert(9)</script>");
+    expect(breakoutHtml).toContain("\\u003c/script\\u003e");
   });
 });

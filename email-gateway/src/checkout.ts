@@ -1,3 +1,8 @@
+import {
+  EIP3009_DOMAIN_NAME,
+  EIP3009_DOMAIN_VERSION,
+} from "../../relay/src/eip3009";
+
 export function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")
@@ -21,6 +26,27 @@ function formatNetworkLabel(network: string): string {
 
 function chainIdForNetwork(network: string): number {
   return network === "eip155:8453" ? 8453 : 84532;
+}
+
+function chainConfigForNetwork(network: string) {
+  if (network === "eip155:8453") {
+    return {
+      chainId: 8453,
+      chainIdHex: "0x2105",
+      chainName: "Base",
+      nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+      rpcUrls: ["https://mainnet.base.org"],
+      blockExplorerUrls: ["https://basescan.org"],
+    };
+  }
+  return {
+    chainId: 84532,
+    chainIdHex: "0x14a34",
+    chainName: "Base Sepolia",
+    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+    rpcUrls: ["https://sepolia.base.org"],
+    blockExplorerUrls: ["https://sepolia.basescan.org"],
+  };
 }
 
 export interface CheckoutPageParams {
@@ -53,24 +79,40 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
   const safePayTo = escapeHtml(params.payTo);
   const safeAmount = escapeHtml(params.amountAtomic);
   const chainId = chainIdForNetwork(params.network);
-  const expiresIso = escapeHtml(new Date(params.expiresAt).toISOString().replace("T", " ").slice(0, 16) + " UTC");
+  const chainCfg = chainConfigForNetwork(params.network);
+  const expiresIso = escapeHtml(
+    new Date(params.expiresAt).toISOString().replace("T", " ").slice(0, 16) + " UTC"
+  );
   const isSettled = params.status === "SETTLED";
   const safeTxHash = escapeHtml(params.settlementTxHash ?? "");
   const settledIso = params.settledAt
-    ? escapeHtml(new Date(params.settledAt).toISOString().replace("T", " ").slice(0, 16) + " UTC")
+    ? escapeHtml(
+        new Date(params.settledAt).toISOString().replace("T", " ").slice(0, 16) + " UTC"
+      )
     : "";
 
   const authBadge = (label: string, passed: boolean) =>
     `<span class="badge ${passed ? "badge-ok" : "badge-fail"}">${escapeHtml(label)}=${passed ? "pass" : "fail"}</span>`;
 
+  // Escape '<' so untrusted values can never break out of the inline <script> tag.
   const configJson = JSON.stringify({
     envelopeId: params.envelopeId,
     network: params.network,
     chainId,
+    chainIdHex: chainCfg.chainIdHex,
+    chainName: chainCfg.chainName,
+    nativeCurrency: chainCfg.nativeCurrency,
+    rpcUrls: chainCfg.rpcUrls,
+    blockExplorerUrls: chainCfg.blockExplorerUrls,
+    domainName: EIP3009_DOMAIN_NAME,
+    domainVersion: EIP3009_DOMAIN_VERSION,
     amountAtomic: params.amountAtomic,
     asset: params.asset,
     payTo: params.payTo,
-  }).replace(/</g, "\\u003c");
+  })
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026");
 
   return `<!doctype html>
 <html lang="en">
@@ -93,6 +135,8 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       --ok-border: #1d5b3f;
       --fail-bg: #2e1518;
       --fail-fg: #f87171;
+      --warn-bg: #2b220d;
+      --warn-fg: #fbbf24;
     }
     * { box-sizing: border-box; }
     body {
@@ -171,6 +215,7 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
     }
     .badge-ok { background: var(--ok-bg); color: var(--ok-fg); border: 1px solid var(--ok-border); }
     .badge-fail { background: var(--fail-bg); color: var(--fail-fg); }
+    .badge-state { background: var(--warn-bg); color: var(--warn-fg); border: 1px solid rgba(251, 191, 36, 0.35); }
     .price-box {
       display: flex;
       align-items: baseline;
@@ -178,10 +223,35 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       padding: 14px 16px;
       border-radius: 12px;
       border: 1px solid var(--border);
-      margin-bottom: 16px;
+      margin-bottom: 14px;
     }
     .price { font-size: 24px; font-weight: 700; }
     .net { font-size: 13px; color: var(--muted); }
+    .steps {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px;
+      margin-bottom: 14px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .step {
+      padding: 3px 7px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+    }
+    .step.active {
+      color: var(--text);
+      border-color: var(--accent);
+      background: rgba(59, 130, 246, 0.14);
+      font-weight: 600;
+    }
+    .step.done {
+      color: var(--ok-fg);
+      border-color: var(--ok-border);
+      background: var(--ok-bg);
+    }
     button {
       width: 100%;
       padding: 13px 16px;
@@ -248,9 +318,17 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       <span class="net">${networkLabel} (${safeNetwork})</span>
     </div>
 
-    <button id="pay-btn" type="button">Sign EIP-3009 &amp; Release Email</button>
+    <div class="steps" aria-label="Checkout progress">
+      <span id="step-idle" class="step active">Idle</span>
+      <span id="step-connecting" class="step">Connecting</span>
+      <span id="step-signing" class="step">Signing</span>
+      <span id="step-settling" class="step">Settling</span>
+      <span id="step-delivered" class="step">Delivered!</span>
+    </div>
+
+    <button id="pay-btn" type="button">Connect Wallet &amp; Sign EIP-3009</button>
     <div id="status" class="status" role="status" aria-live="polite">
-      Supports Privy embedded wallet hook or injected EIP-1193 wallet.
+      State: Idle — MetaMask, Coinbase Wallet, Rabby, or Privy hook supported.
     </div>
 
     <div class="note">
@@ -263,6 +341,22 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
         const cfg = ${configJson};
         const btn = document.getElementById("pay-btn");
         const statusEl = document.getElementById("status");
+        const stepOrder = ["idle", "connecting", "signing", "settling", "delivered"];
+
+        function setStep(activeKey) {
+          const activeIdx = stepOrder.indexOf(activeKey);
+          for (let i = 0; i < stepOrder.length; i++) {
+            const el = document.getElementById("step-" + stepOrder[i]);
+            if (!el) continue;
+            if (i < activeIdx) {
+              el.className = "step done";
+            } else if (i === activeIdx) {
+              el.className = activeKey === "delivered" ? "step done" : "step active";
+            } else {
+              el.className = "step";
+            }
+          }
+        }
 
         function setStatus(msg, cls) {
           statusEl.textContent = msg;
@@ -273,6 +367,52 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
           const bytes = new Uint8Array(32);
           crypto.getRandomValues(bytes);
           return "0x" + Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+        }
+
+        function formatWalletError(err) {
+          const code = err && (err.code || (err.cause && err.cause.code));
+          const raw = (err && err.message) ? String(err.message) : String(err);
+          if (code === 4001 || code === "ACTION_REJECTED" || /user rejected|denied/i.test(raw)) {
+            return "Request cancelled in wallet. You were not charged.";
+          }
+          if (/insufficient funds|insufficient balance|exceeds balance/i.test(raw)) {
+            return "Insufficient USDC balance on " + cfg.chainName + " to cover this authorization.";
+          }
+          if (/chain/i.test(raw) && /switch|add|unsupported/i.test(raw)) {
+            return "Please switch your wallet to " + cfg.chainName + " (" + cfg.chainIdHex + ") and try again.";
+          }
+          return raw;
+        }
+
+        async function ensureNetwork(provider) {
+          const currentChainId = await provider.request({ method: "eth_chainId" });
+          if (typeof currentChainId === "string" && currentChainId.toLowerCase() === cfg.chainIdHex.toLowerCase()) {
+            return;
+          }
+          try {
+            await provider.request({
+              method: "wallet_switchEthereumChain",
+              params: [{ chainId: cfg.chainIdHex }],
+            });
+          } catch (switchErr) {
+            const code = switchErr && (switchErr.code || (switchErr.data && switchErr.data.originalError && switchErr.data.originalError.code));
+            if (code === 4902) {
+              await provider.request({
+                method: "wallet_addEthereumChain",
+                params: [
+                  {
+                    chainId: cfg.chainIdHex,
+                    chainName: cfg.chainName,
+                    nativeCurrency: cfg.nativeCurrency,
+                    rpcUrls: cfg.rpcUrls,
+                    blockExplorerUrls: cfg.blockExplorerUrls,
+                  },
+                ],
+              });
+            } else {
+              throw switchErr;
+            }
+          }
         }
 
         btn.addEventListener("click", async () => {
@@ -290,13 +430,18 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
             let paymentSignatureB64 = null;
 
             if (typeof window.__STAMP_PRIVY_SIGN__ === "function") {
-              setStatus("Requesting Privy EIP-3009 signature…");
+              setStep("signing");
+              setStatus("Signing — requesting Privy EIP-3009 signature…");
               paymentSignatureB64 = await window.__STAMP_PRIVY_SIGN__(cfg, authorizationBase);
             } else if (window.ethereum && typeof window.ethereum.request === "function") {
-              setStatus("Connecting wallet…");
+              setStep("connecting");
+              setStatus("Connecting — requesting wallet account…");
               const accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
               const from = accounts && accounts[0];
               if (!from) throw new Error("No wallet account returned.");
+
+              setStatus("Connecting — switching wallet to " + cfg.chainName + " (" + cfg.chainIdHex + ")…");
+              await ensureNetwork(window.ethereum);
 
               const authorization = { from, ...authorizationBase };
               const typedData = {
@@ -318,15 +463,16 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
                 },
                 primaryType: "TransferWithAuthorization",
                 domain: {
-                  name: "USDC",
-                  version: "2",
+                  name: cfg.domainName,
+                  version: cfg.domainVersion,
                   chainId: cfg.chainId,
                   verifyingContract: cfg.asset,
                 },
                 message: authorization,
               };
 
-              setStatus("Please sign TransferWithAuthorization in your wallet…");
+              setStep("signing");
+              setStatus("Signing — approve TransferWithAuthorization in your wallet…");
               const signature = await window.ethereum.request({
                 method: "eth_signTypedData_v4",
                 params: [from, JSON.stringify(typedData)],
@@ -344,15 +490,17 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
               };
               paymentSignatureB64 = btoa(JSON.stringify(payload));
             } else {
+              setStep("idle");
               setStatus(
-                "No injected wallet detected. Open in a wallet browser or connect Privy to sign the EIP-3009 authorization.",
+                "No injected wallet detected. Open in MetaMask, Coinbase Wallet, Rabby, or connect Privy.",
                 "err"
               );
               btn.disabled = false;
               return;
             }
 
-            setStatus("Verifying signature & releasing email…");
+            setStep("settling");
+            setStatus("Settling — verifying EIP-3009 signature & releasing email…");
             const resp = await fetch("/pay/" + cfg.envelopeId + "/settle", {
               method: "POST",
               headers: { "PAYMENT-SIGNATURE": paymentSignatureB64 },
@@ -361,9 +509,15 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
             if (!resp.ok) {
               throw new Error(body.message || body.error || ("HTTP " + resp.status));
             }
-            setStatus("Email released to inbox. Receipt: " + (body.settlement_tx_hash || "confirmed"), "ok");
+            setStep("delivered");
+            btn.textContent = "Delivered!";
+            setStatus(
+              "Delivered! Email released to inbox. Receipt: " + (body.settlement_tx_hash || "confirmed"),
+              "ok"
+            );
           } catch (err) {
-            setStatus(err instanceof Error ? err.message : String(err), "err");
+            setStep("idle");
+            setStatus(formatWalletError(err), "err");
             btn.disabled = false;
           }
         });
