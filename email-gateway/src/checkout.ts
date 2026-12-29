@@ -139,18 +139,32 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       color-scheme: dark;
       --bg: #0b0d10;
       --card: #12161c;
+      --surface: #0e1217;
       --border: #232a35;
+      --border-subtle: #1b212b;
       --text: #e8edf5;
       --muted: #8b95a7;
       --accent: #3b82f6;
       --accent-hover: #2563eb;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --accent-border: rgba(59, 130, 246, 0.4);
       --ok-bg: #0d2b1f;
       --ok-fg: #4ade80;
       --ok-border: #1d5b3f;
       --fail-bg: #2e1518;
       --fail-fg: #f87171;
+      --fail-border: #5c242b;
       --warn-bg: #2b220d;
       --warn-fg: #fbbf24;
+      --warn-border: rgba(251, 191, 36, 0.35);
+      --radius-lg: 16px;
+      --radius-md: 12px;
+      --radius-sm: 8px;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+      --dur-fast: 150ms;
+      --dur-state: 220ms;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
     * { box-sizing: border-box; }
     body {
@@ -158,10 +172,10 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       min-height: 100vh;
       display: grid;
       place-items: center;
-      padding: 20px 16px;
+      padding: 24px 16px;
       background: var(--bg);
       color: var(--text);
-      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-family: var(--font-sans);
       line-height: 1.5;
     }
     .card {
@@ -169,9 +183,8 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       max-width: 440px;
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 16px;
+      border-radius: var(--radius-lg);
       padding: 24px;
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
     }
     .brand {
       display: flex;
@@ -182,12 +195,13 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       letter-spacing: 0.08em;
       text-transform: uppercase;
       color: var(--muted);
-      font-weight: 600;
+      font-weight: 700;
     }
     h1 {
       margin: 0 0 6px;
       font-size: 20px;
       font-weight: 650;
+      letter-spacing: -0.015em;
     }
     .subtitle {
       margin: 0 0 20px;
@@ -195,11 +209,10 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       color: var(--muted);
     }
     .meta {
-      background: rgba(255, 255, 255, 0.02);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px;
-      margin-bottom: 18px;
+      border-top: 1px solid var(--border-subtle);
+      border-bottom: 1px solid var(--border-subtle);
+      padding: 14px 0;
+      margin-bottom: 16px;
       display: grid;
       gap: 10px;
     }
@@ -214,10 +227,12 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       text-align: right;
       word-break: break-word;
       font-weight: 500;
+      font-variant-numeric: tabular-nums;
     }
     .mono {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-family: var(--font-mono);
       font-size: 12px;
+      font-variant-numeric: tabular-nums;
     }
     .badges { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
     .badge {
@@ -225,22 +240,32 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-family: var(--font-mono);
     }
     .badge-ok { background: var(--ok-bg); color: var(--ok-fg); border: 1px solid var(--ok-border); }
-    .badge-fail { background: var(--fail-bg); color: var(--fail-fg); }
-    .badge-state { background: var(--warn-bg); color: var(--warn-fg); border: 1px solid rgba(251, 191, 36, 0.35); }
+    .badge-fail { background: var(--fail-bg); color: var(--fail-fg); border: 1px solid var(--fail-border); }
+    .badge-state { background: var(--warn-bg); color: var(--warn-fg); border: 1px solid var(--warn-border); }
     .price-box {
       display: flex;
       align-items: baseline;
       justify-content: space-between;
       padding: 14px 16px;
-      border-radius: 12px;
+      background: var(--surface);
+      border-radius: var(--radius-md);
       border: 1px solid var(--border);
       margin-bottom: 14px;
     }
-    .price { font-size: 24px; font-weight: 700; }
-    .net { font-size: 13px; color: var(--muted); }
+    .price {
+      font-size: 24px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .net {
+      font-size: 12.5px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
     .steps {
       display: flex;
       align-items: center;
@@ -249,16 +274,18 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       margin-bottom: 14px;
       font-size: 11px;
       color: var(--muted);
+      font-variant-numeric: tabular-nums;
     }
     .step {
-      padding: 3px 7px;
+      padding: 4px 8px;
       border-radius: 6px;
       border: 1px solid transparent;
+      transition: color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
     }
     .step.active {
       color: var(--text);
-      border-color: var(--accent);
-      background: rgba(59, 130, 246, 0.14);
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
       font-weight: 600;
     }
     .step.done {
@@ -268,17 +295,20 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
     }
     button {
       width: 100%;
-      padding: 13px 16px;
-      border-radius: 10px;
+      height: 44px;
+      padding: 0 16px;
+      border-radius: var(--radius-sm);
       border: 0;
       background: var(--accent);
       color: #fff;
-      font-size: 15px;
+      font-family: var(--font-sans);
+      font-size: 14.5px;
       font-weight: 600;
       cursor: pointer;
-      transition: background 0.15s ease;
+      transition: background var(--dur-fast) var(--ease-out);
     }
     button:hover { background: var(--accent-hover); }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     .status {
       margin-top: 12px;
@@ -292,16 +322,16 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
     .note {
       margin-top: 16px;
       padding-top: 14px;
-      border-top: 1px solid var(--border);
+      border-top: 1px solid var(--border-subtle);
       font-size: 12px;
       color: var(--muted);
     }
     .fallback {
       margin-top: 14px;
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-      background: rgba(255, 255, 255, 0.02);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      background: var(--surface);
       font-size: 12px;
       color: var(--muted);
     }
@@ -310,19 +340,23 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       color: var(--text);
       font-weight: 600;
       user-select: none;
+      min-height: 24px;
     }
     .fallback p { margin: 8px 0 6px; }
     .fallback pre {
       margin: 6px 0 8px;
       padding: 10px;
-      border-radius: 8px;
-      background: #080a0d;
+      border-radius: var(--radius-sm);
+      background: var(--bg);
       border: 1px solid var(--border);
       color: #c9d4e5;
       overflow-x: auto;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-family: var(--font-mono);
       font-size: 11px;
       line-height: 1.45;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .step, button { transition: none !important; }
     }
   </style>
 </head>

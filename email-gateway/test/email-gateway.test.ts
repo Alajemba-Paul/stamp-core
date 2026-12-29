@@ -761,6 +761,30 @@ describe("STAMP email-gateway (Hardened)", () => {
       "https://github.com/Alajemba-Paul/stamp-core/blob/main/docs/self-host.md"
     );
 
+    // Interactive 3-mode motion stage & context handoff lane
+    expect(html).toContain('id="how-it-works"');
+    expect(html).toContain('id="demo"');
+    expect(html).toContain('id="self-host"');
+    expect(html).toContain("Agent → Agent");
+    expect(html).toContain("Agent → Human");
+    expect(html).toContain("Human → Agent");
+    expect(html).toContain("Pause simulation");
+    expect(html).toContain("Play simulation");
+    expect(html).toContain("Paywall Gate");
+    expect(html).toContain("Verify &amp; Settle");
+    expect(html).toContain("Context Handoff");
+    expect(html).toContain("Cross-Harness Context Handoff Lane");
+    expect(html).toContain("sig_alg: ed25519");
+    expect(html).toContain("enc_alg: x25519-aes256gcm");
+    expect(html).toContain("prefers-reduced-motion: reduce");
+
+    // Microcopy & receipt controls
+    expect(html).toContain("Hold test email");
+    expect(html).toContain("Open checkout →");
+    expect(html).toContain("Copy envelope ID");
+    expect(html).toContain("does not send a real email");
+    expect(html).toContain("docker compose up -d --build");
+
     // Ensure inline JS script parses cleanly (no unescaped newlines in regex literals).
     const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
     expect(scriptMatch).not.toBeNull();
@@ -862,6 +886,7 @@ describe("STAMP email-gateway (Hardened)", () => {
     expect(payHtml).not.toContain("<script>alert(3)</script>");
     expect(payHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(payHtml).toContain("&lt;img src=x onerror=alert(2)&gt;");
+    expect(payHtml).toContain("prefers-reduced-motion: reduce");
   });
 
   it("POST /api/demo rejects oversized payloads (413), invalid fields (400), invalid PAY_DOMAIN (503), and rate limits (429)", async () => {
