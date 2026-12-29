@@ -23,7 +23,7 @@ QUARANTINE_TTL_HOURS = "48"
 DEFAULT_NETWORK = "eip155:84532"
 DEFAULT_PRICE_USDC = "50000"
 # Public hostname for checkout links (stamp.local fails closed with 503):
-PAY_DOMAIN = "alajembapaul.cv"
+PAY_DOMAIN = "stamp.alajembapaul.cv"
 AUTHSERV_ID = "mx.cloudflare.net"
 RELAY_URL = "https://stamp-relay.paulthepundit.workers.dev"
 ALLOWLIST_SENDERS = ""

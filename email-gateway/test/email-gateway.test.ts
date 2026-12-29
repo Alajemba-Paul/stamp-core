@@ -736,9 +736,9 @@ describe("STAMP email-gateway (Hardened)", () => {
   });
 
   it("renders hosted sandbox at GET / with CSP, nosniff, demo form, links, and escaped config", async () => {
-    const gatewayEnv = makeGatewayEnv({ PAY_DOMAIN: "alajembapaul.cv" });
+    const gatewayEnv = makeGatewayEnv({ PAY_DOMAIN: "stamp.alajembapaul.cv" });
     const resp = await worker.fetch(
-      new Request("https://pay.alajembapaul.cv/"),
+      new Request("https://pay.stamp.alajembapaul.cv/"),
       gatewayEnv,
       dummyCtx
     );
@@ -779,13 +779,13 @@ describe("STAMP email-gateway (Hardened)", () => {
   });
 
   it("POST /api/demo creates real QuarantineDO entry, omits secret token, and escapes HTML on /pay/:id", async () => {
-    const gatewayEnv = makeGatewayEnv({ PAY_DOMAIN: "alajembapaul.cv" });
+    const gatewayEnv = makeGatewayEnv({ PAY_DOMAIN: "stamp.alajembapaul.cv" });
     const xssFrom = 'evil"<script>alert(1)</script>@x.test';
     const xssSubject = `<img src=x onerror=alert(2)>`;
     const xssBody = `<script>alert(3)</script> hello demo`;
 
     const demoResp = await worker.fetch(
-      new Request("https://pay.alajembapaul.cv/api/demo", {
+      new Request("https://pay.stamp.alajembapaul.cv/api/demo", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -806,7 +806,7 @@ describe("STAMP email-gateway (Hardened)", () => {
     expect(typeof demoJson.envelope_id).toBe("string");
     const envelopeId = demoJson.envelope_id as string;
     expect(envelopeId).toMatch(/^[0-9a-f]{64}$/);
-    expect(demoJson.pay_url).toBe(`https://pay.alajembapaul.cv/pay/${envelopeId}`);
+    expect(demoJson.pay_url).toBe(`https://pay.stamp.alajembapaul.cv/pay/${envelopeId}`);
     expect(typeof demoJson.expires_at).toBe("number");
     expect((demoJson.expires_at as number) - Date.now()).toBeGreaterThan(47 * 60 * 60 * 1000);
     // Secret quarantine tokens must NOT leak in public demo response.
@@ -815,14 +815,14 @@ describe("STAMP email-gateway (Hardened)", () => {
 
     // Verify stored in QuarantineDO with demo recipient and protected operator API.
     const unauthGet = await worker.fetch(
-      new Request(`https://pay.alajembapaul.cv/v1/quarantine/${envelopeId}`),
+      new Request(`https://pay.stamp.alajembapaul.cv/v1/quarantine/${envelopeId}`),
       gatewayEnv,
       dummyCtx
     );
     expect(unauthGet.status).toBe(401);
 
     const opGet = await worker.fetch(
-      new Request(`https://pay.alajembapaul.cv/v1/quarantine/${envelopeId}`, {
+      new Request(`https://pay.stamp.alajembapaul.cv/v1/quarantine/${envelopeId}`, {
         headers: { Authorization: `Bearer ${TEST_OPERATOR_TOKEN}` },
       }),
       gatewayEnv,
@@ -838,17 +838,17 @@ describe("STAMP email-gateway (Hardened)", () => {
 
     // /pay/:envelope_id returns 402 JSON challenge and escapes untrusted HTML in HTML mode.
     const payJsonResp = await worker.fetch(
-      new Request(`https://pay.alajembapaul.cv/pay/${envelopeId}`),
+      new Request(`https://pay.stamp.alajembapaul.cv/pay/${envelopeId}`),
       gatewayEnv,
       dummyCtx
     );
     expect(payJsonResp.status).toBe(402);
     const payJson = (await payJsonResp.json()) as Record<string, unknown>;
-    expect(payJson.pay_url).toBe(`https://pay.alajembapaul.cv/pay/${envelopeId}`);
+    expect(payJson.pay_url).toBe(`https://pay.stamp.alajembapaul.cv/pay/${envelopeId}`);
     expect(payJson.required_nonce).toBe(`0x${envelopeId}`);
 
     const payHtmlResp = await worker.fetch(
-      new Request(`https://pay.alajembapaul.cv/pay/${envelopeId}`, {
+      new Request(`https://pay.stamp.alajembapaul.cv/pay/${envelopeId}`, {
         headers: { Accept: "text/html" },
       }),
       gatewayEnv,
@@ -865,11 +865,11 @@ describe("STAMP email-gateway (Hardened)", () => {
   });
 
   it("POST /api/demo rejects oversized payloads (413), invalid fields (400), invalid PAY_DOMAIN (503), and rate limits (429)", async () => {
-    const gatewayEnv = makeGatewayEnv({ PAY_DOMAIN: "alajembapaul.cv" });
+    const gatewayEnv = makeGatewayEnv({ PAY_DOMAIN: "stamp.alajembapaul.cv" });
 
     // Oversized raw JSON (>16 KiB) -> 413
     const hugeResp = await worker.fetch(
-      new Request("https://pay.alajembapaul.cv/api/demo", {
+      new Request("https://pay.stamp.alajembapaul.cv/api/demo", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -888,7 +888,7 @@ describe("STAMP email-gateway (Hardened)", () => {
 
     // Body > 4000 chars (still < 16 KiB JSON) -> 400
     const longBodyResp = await worker.fetch(
-      new Request("https://pay.alajembapaul.cv/api/demo", {
+      new Request("https://pay.stamp.alajembapaul.cv/api/demo", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -915,7 +915,7 @@ describe("STAMP email-gateway (Hardened)", () => {
     ];
     for (let i = 0; i < badInputs.length; i++) {
       const resp = await worker.fetch(
-        new Request("https://pay.alajembapaul.cv/api/demo", {
+        new Request("https://pay.stamp.alajembapaul.cv/api/demo", {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -931,7 +931,7 @@ describe("STAMP email-gateway (Hardened)", () => {
 
     // Malformed JSON -> 400
     const badJsonResp = await worker.fetch(
-      new Request("https://pay.alajembapaul.cv/api/demo", {
+      new Request("https://pay.stamp.alajembapaul.cv/api/demo", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -946,7 +946,7 @@ describe("STAMP email-gateway (Hardened)", () => {
 
     // stamp.local PAY_DOMAIN fails closed with 503
     const localDomainResp = await worker.fetch(
-      new Request("https://pay.alajembapaul.cv/api/demo", {
+      new Request("https://pay.stamp.alajembapaul.cv/api/demo", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -967,7 +967,7 @@ describe("STAMP email-gateway (Hardened)", () => {
     const rateIp = "203.0.113.99";
     for (let i = 0; i < 10; i++) {
       const ok = await worker.fetch(
-        new Request("https://pay.alajembapaul.cv/api/demo", {
+        new Request("https://pay.stamp.alajembapaul.cv/api/demo", {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -985,7 +985,7 @@ describe("STAMP email-gateway (Hardened)", () => {
       expect(ok.status).toBe(201);
     }
     const blocked = await worker.fetch(
-      new Request("https://pay.alajembapaul.cv/api/demo", {
+      new Request("https://pay.stamp.alajembapaul.cv/api/demo", {
         method: "POST",
         headers: {
           "content-type": "application/json",
