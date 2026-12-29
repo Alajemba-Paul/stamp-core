@@ -604,7 +604,7 @@ function isValidPayDomain(env: Env): { ok: true; domain: string } | { ok: false;
 function buildPayUrl(envelopeId: string, env: Env): string | null {
   const valid = isValidPayDomain(env);
   if (!valid.ok) return null;
-  return `https://pay.${valid.domain}/pay/${envelopeId}`;
+  return `https://${valid.domain}/pay/${envelopeId}`;
 }
 
 function buildPaymentRequiredChallenge(

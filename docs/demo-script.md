@@ -11,7 +11,7 @@ Use a dark terminal theme with font size `18px` or larger.
 - **Durable Object:** A Cloudflare Workers object with its own single-writer SQLite storage.
 
 - **Left Pane:** `$0.00` same-owner handoff on `stamp-relay` (`mcp/` and `https://stamp-relay.paulthepundit.workers.dev`).
-- **Right Pane:** Hold-and-Challenge checkout on `stamp-email-gateway` (`https://pay.alajembapaul.cv/`) with EIP-3009 signing on Base Sepolia.
+- **Right Pane:** Hold-and-Challenge checkout on `stamp-email-gateway` (`https://stamp.alajembapaul.cv/`) with EIP-3009 signing on Base Sepolia.
 
 ---
 
@@ -38,17 +38,17 @@ Use a dark terminal theme with font size `18px` or larger.
 ### 0:24 – 0:38 · Right Pane: Inbound Email or Sandbox → Hold-and-Challenge
 
 1. Send an unallowlisted email with `dkim=pass`, `dmarc=pass`, and a spoofed `X-STAMP-Paid: true` header to `owner@alajembapaul.cv`.
-   Or open the hosted sandbox at `https://pay.alajembapaul.cv/` and send `POST /api/demo` for `demo@alajembapaul.cv`.
+   Or open the hosted sandbox at `https://stamp.alajembapaul.cv/` and send `POST /api/demo` for `demo@alajembapaul.cv`.
 2. Show the Worker log: the gateway stores `X-STAMP-Paid` inside `untrusted_stamp_hints`.
    It holds the message in SQLite `QuarantineDO` with a 48-hour alarm.
-3. Show the challenge reply link: `https://pay.alajembapaul.cv/pay/<envelope_id>`.
+3. Show the challenge reply link: `https://stamp.alajembapaul.cv/pay/<envelope_id>`.
 
 - **Voiceover:**
   > "Cold email enters Cloudflare Email Routing. The gateway ignores spoofed headers. QuarantineDO holds unpaid mail for 48 hours and replies with a bond link."
 
 ### 0:38 – 0:54 · Right Pane: Live EIP-3009 Sign and Release
 
-1. Open `https://pay.alajembapaul.cv/pay/<envelope_id>` in a browser wallet on Base Sepolia (`0x14a34`).
+1. Open `https://stamp.alajembapaul.cv/pay/<envelope_id>` in a browser wallet on Base Sepolia (`0x14a34`).
 2. Click **Connect Wallet & Sign EIP-3009**.
 3. Show the state pills change: **`Idle` → `Connecting` → `Signing` → `Settling` → `Delivered!`**.
 4. Point to the wallet prompt: `TransferWithAuthorization`, `$0.05 USDC` (`50000`), and contract `0x036CbD53842c5426634e7929541eC2318f3dCF7e`.
@@ -72,7 +72,7 @@ Use a dark terminal theme with font size `18px` or larger.
 1. Fund a Base Sepolia wallet with test USDC (`0x036CbD53842c5426634e7929541eC2318f3dCF7e`).
 2. Check that `https://stamp-relay.paulthepundit.workers.dev/health` returns `200`.
 3. Check that `https://stamp-email-gateway.paulthepundit.workers.dev/health` returns `200`.
-4. Check that `https://pay.alajembapaul.cv/` loads the hosted sandbox.
+4. Check that `https://stamp.alajembapaul.cv/` loads the hosted sandbox.
 5. Hide extra browser tabs and extensions.
 6. Clear terminal history on screen before you start recording.
 

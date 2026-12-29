@@ -562,7 +562,7 @@ describe("STAMP Portable Server (Hardened Node/SQLite + Hono)", () => {
         pay_url: string;
       };
       expect(okJson.status).toBe("UNPAID_QUARANTINED");
-      expect(okJson.pay_url).toBe(`https://pay.stamp.example.com/pay/${okJson.envelope_id}`);
+      expect(okJson.pay_url).toBe(`https://stamp.example.com/pay/${okJson.envelope_id}`);
 
       // Unauthenticated quarantine GET/DELETE -> 401
       expect((await app.request(`/v1/quarantine/${okJson.envelope_id}`)).status).toBe(401);

@@ -22,7 +22,7 @@ The native relay stores only ciphertext and routing metadata.
 | --- | --- | --- |
 | **Native Relay** (`relay/`) | `https://stamp-relay.paulthepundit.workers.dev` | [`/health`](https://stamp-relay.paulthepundit.workers.dev/health) |
 | **Email Gateway** (`email-gateway/`) | `https://stamp-email-gateway.paulthepundit.workers.dev` | [`/health`](https://stamp-email-gateway.paulthepundit.workers.dev/health) |
-| **Hosted Sandbox & Checkout** (`PAY_DOMAIN = "alajembapaul.cv"`) | `https://pay.alajembapaul.cv/` | [`/health`](https://pay.alajembapaul.cv/health) |
+| **Hosted Sandbox & Checkout** (`PAY_DOMAIN = "stamp.alajembapaul.cv"`) | `https://stamp.alajembapaul.cv/` | [`/health`](https://stamp.alajembapaul.cv/health) |
 
 - **Network:** Base Sepolia (`eip155:84532`)
 - **Asset:** USDC (`0x036CbD53842c5426634e7929541eC2318f3dCF7e`)
@@ -31,7 +31,7 @@ The native relay stores only ciphertext and routing metadata.
 
 ## Hosted Sandbox
 
-Open `https://pay.alajembapaul.cv/` (`GET /`) to test Hold-and-Challenge checkout without sending an email.
+Open `https://stamp.alajembapaul.cv/` (`GET /`) to test Hold-and-Challenge checkout without sending an email.
 
 The sandbox sends `POST /api/demo` with JSON `{ from, subject, body }`.
 That request creates a real `QuarantineDO` entry for `demo@alajembapaul.cv`.
@@ -41,7 +41,7 @@ The endpoint returns HTTP `201` with this JSON body:
 {
   "ok": true,
   "envelope_id": "<64-char hex id>",
-  "pay_url": "https://pay.alajembapaul.cv/pay/<envelope_id>",
+  "pay_url": "https://stamp.alajembapaul.cv/pay/<envelope_id>",
   "expires_at": 1798580000000
 }
 ```
@@ -212,7 +212,7 @@ npm run deploy
 
 #### Deploy `email-gateway/`
 
-Check that `email-gateway/wrangler.toml` sets `PAY_DOMAIN = "alajembapaul.cv"` (or your public domain) and enables the `[[services]]` binding for `RELAY_SERVICE`.
+Check that `email-gateway/wrangler.toml` sets `PAY_DOMAIN = "stamp.alajembapaul.cv"` (or your public domain) and enables the `[[services]]` binding for `RELAY_SERVICE`.
 
 1. Run these commands in `email-gateway/`:
 
@@ -243,7 +243,7 @@ npm run deploy
 4. Open **Cloudflare Dashboard → Email → Email Routing → Routing rules**.
 5. Set the **Catch-all address** action to **`Send to a Worker`**.
 6. Select **`stamp-email-gateway`** as the destination.
-7. Attach the custom domain **`pay.alajembapaul.cv`** (or `pay.<your-domain>`) to `stamp-email-gateway`.
+7. Attach the custom domain **`stamp.alajembapaul.cv`** (or `stamp.<your-domain>`) to `stamp-email-gateway`.
 
 ---
 

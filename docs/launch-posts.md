@@ -1,6 +1,6 @@
 # STAMP Protocol v1.0 — Launch Posts
 
-Short, technical launch drafts ready to copy-paste. Adjust links once your custom `pay.<domain>` route is attached.
+Short, technical launch drafts ready to copy-paste. Adjust links once your custom `stamp.<domain>` route is attached.
 
 ---
 

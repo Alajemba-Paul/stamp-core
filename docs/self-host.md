@@ -120,7 +120,7 @@ npm run deploy
 ### 4. Connect the Custom Domain and Email Routing
 
 1. Open **Workers & Pages → `stamp-email-gateway` → Settings → Domains & Routes → Custom Domain**.
-2. Add `pay.alajembapaul.cv` (or `pay.<yourdomain.com>`).
+2. Add `stamp.alajembapaul.cv` (or `stamp.<yourdomain.com>`).
 3. Open **`<yourdomain.com>` → Email → Email Routing → Routing rules → Catch-all**.
 4. Set Action to **`Send to a Worker`**.
 5. Set Destination to **`stamp-email-gateway`**.
@@ -135,18 +135,18 @@ curl -sS https://stamp-relay.paulthepundit.workers.dev/health
 curl -sS https://stamp-email-gateway.paulthepundit.workers.dev/health
 ```
 
-2. Open the hosted sandbox at `https://pay.alajembapaul.cv/` (`GET /`).
+2. Open the hosted sandbox at `https://stamp.alajembapaul.cv/` (`GET /`).
 3. Create a demo quarantine entry with `POST /api/demo` (recipient `demo@alajembapaul.cv`):
 
 ```bash
-curl -sS -X POST https://pay.alajembapaul.cv/api/demo \
+curl -sS -X POST https://stamp.alajembapaul.cv/api/demo \
   -H "content-type: application/json" \
   -d '{"from":"alice@example.com","subject":"Sandbox test","body":"Hello STAMP"}'
 ```
 
 The endpoint requires JSON fields `from` (valid email), `subject` (max 200 chars), and `body` (max 4000 chars).
 It returns HTTP `201` with `{ ok: true, envelope_id, pay_url, expires_at }`.
-Open `pay_url` (`https://pay.alajembapaul.cv/pay/:envelope_id`) to test EIP-3009 signing.
+Open `pay_url` (`https://stamp.alajembapaul.cv/pay/:envelope_id`) to test EIP-3009 signing.
 
 ---
 
@@ -202,7 +202,7 @@ curl -sS http://127.0.0.1:8788/health
 
 ### 3. Configure the Inbound Email Webhook
 
-Point Postmark, Mailgun, Resend, or your SMTP forwarder to `https://pay.<yourdomain.com>/inbound/email`.
+Point Postmark, Mailgun, Resend, or your SMTP forwarder to `https://<yourdomain.com>/inbound/email`.
 
 Send one of these authentication headers on every request:
 

@@ -1531,7 +1531,7 @@ export function createStampServerApp(
         ttl_ms: ttlMs,
       });
 
-      const payUrl = `https://pay.${domainValid.domain}/pay/${envelopeId}`;
+      const payUrl = `https://${domainValid.domain}/pay/${envelopeId}`;
       return jsonResp(
         {
           ok: true,
@@ -1634,7 +1634,7 @@ export function createStampServerApp(
           ok: false,
           envelope_id: envelopeId,
           status: record.payment_status,
-          pay_url: `https://pay.${domainValid.domain}/pay/${envelopeId}`,
+          pay_url: `https://${domainValid.domain}/pay/${envelopeId}`,
           dkim_pass: record.dkim_pass,
           dmarc_pass: record.dmarc_pass,
           expires_at: record.expires_at,
