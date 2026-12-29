@@ -19,6 +19,7 @@ import worker, {
   type QuarantineDO,
 } from "../src/index";
 import { renderCheckoutHtml } from "../src/checkout";
+import { renderSandboxHtml } from "../src/sandbox";
 
 const TEST_PAYER_ACCOUNT = privateKeyToAccount(
   "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
@@ -732,5 +733,274 @@ describe("STAMP email-gateway (Hardened)", () => {
       dummyCtx
     );
     expect(badOptions.status).toBe(403);
+  });
+
+  it("renders hosted sandbox at GET / with CSP, nosniff, demo form, links, and escaped config", async () => {
+    const gatewayEnv = makeGatewayEnv({ PAY_DOMAIN: "alajembapaul.cv" });
+    const resp = await worker.fetch(
+      new Request("https://pay.alajembapaul.cv/"),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(resp.status).toBe(200);
+    expect(resp.headers.get("content-type")).toContain("text/html");
+    expect(resp.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(resp.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(resp.headers.get("content-security-policy")).toContain("connect-src 'self'");
+
+    const html = await resp.text();
+    expect(html).toContain("STAMP Protocol");
+    expect(html).toContain("Hold-and-Challenge");
+    expect(html).toContain("EIP-3009");
+    expect(html).toContain("Try the Demo");
+    expect(html).toContain('id="demo-form"');
+    expect(html).toContain("/api/demo");
+    expect(html).toContain("demo@alajembapaul.cv");
+    expect(html).toContain("https://github.com/Alajemba-Paul/stamp-core");
+    expect(html).toContain(
+      "https://github.com/Alajemba-Paul/stamp-core/blob/main/docs/self-host.md"
+    );
+
+    // Ensure inline JS script parses cleanly (no unescaped newlines in regex literals).
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    expect(() => new Function(scriptMatch![1])).not.toThrow();
+
+    // Ensure renderSandboxHtml escapes untrusted dynamic fields.
+    const xssHtml = renderSandboxHtml({
+      payDomain: 'evil"><script>alert(9)</script>',
+      demoRecipient: 'demo@evil"><img src=x onerror=alert(10)>',
+      amountAtomic: "50000",
+      network: "eip155:84532",
+      ttlHours: 48,
+    });
+    expect(xssHtml).not.toContain("<script>alert(9)</script>");
+    expect(xssHtml).not.toContain("<img src=x onerror=alert(10)>");
+  });
+
+  it("POST /api/demo creates real QuarantineDO entry, omits secret token, and escapes HTML on /pay/:id", async () => {
+    const gatewayEnv = makeGatewayEnv({ PAY_DOMAIN: "alajembapaul.cv" });
+    const xssFrom = 'evil"<script>alert(1)</script>@x.test';
+    const xssSubject = `<img src=x onerror=alert(2)>`;
+    const xssBody = `<script>alert(3)</script> hello demo`;
+
+    const demoResp = await worker.fetch(
+      new Request("https://pay.alajembapaul.cv/api/demo", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.10",
+        },
+        body: JSON.stringify({
+          from: xssFrom,
+          subject: xssSubject,
+          body: xssBody,
+        }),
+      }),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(demoResp.status).toBe(201);
+    const demoJson = (await demoResp.json()) as Record<string, unknown>;
+    expect(demoJson.ok).toBe(true);
+    expect(typeof demoJson.envelope_id).toBe("string");
+    const envelopeId = demoJson.envelope_id as string;
+    expect(envelopeId).toMatch(/^[0-9a-f]{64}$/);
+    expect(demoJson.pay_url).toBe(`https://pay.alajembapaul.cv/pay/${envelopeId}`);
+    expect(typeof demoJson.expires_at).toBe("number");
+    expect((demoJson.expires_at as number) - Date.now()).toBeGreaterThan(47 * 60 * 60 * 1000);
+    // Secret quarantine tokens must NOT leak in public demo response.
+    expect(demoJson.quarantine_token).toBeUndefined();
+    expect(demoJson.quarantine_token_hash).toBeUndefined();
+
+    // Verify stored in QuarantineDO with demo recipient and protected operator API.
+    const unauthGet = await worker.fetch(
+      new Request(`https://pay.alajembapaul.cv/v1/quarantine/${envelopeId}`),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(unauthGet.status).toBe(401);
+
+    const opGet = await worker.fetch(
+      new Request(`https://pay.alajembapaul.cv/v1/quarantine/${envelopeId}`, {
+        headers: { Authorization: `Bearer ${TEST_OPERATOR_TOKEN}` },
+      }),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(opGet.status).toBe(200);
+    const opJson = (await opGet.json()) as { record: Record<string, unknown> };
+    expect(opJson.record.rcpt_to).toBe("demo@alajembapaul.cv");
+    expect(opJson.record.payment_status).toBe("UNPAID_QUARANTINED");
+    expect(opJson.record.dkim_pass).toBe(true);
+    expect(opJson.record.dmarc_pass).toBe(true);
+    expect(opJson.record.quarantine_token_hash).toBeUndefined();
+
+    // /pay/:envelope_id returns 402 JSON challenge and escapes untrusted HTML in HTML mode.
+    const payJsonResp = await worker.fetch(
+      new Request(`https://pay.alajembapaul.cv/pay/${envelopeId}`),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(payJsonResp.status).toBe(402);
+    const payJson = (await payJsonResp.json()) as Record<string, unknown>;
+    expect(payJson.pay_url).toBe(`https://pay.alajembapaul.cv/pay/${envelopeId}`);
+    expect(payJson.required_nonce).toBe(`0x${envelopeId}`);
+
+    const payHtmlResp = await worker.fetch(
+      new Request(`https://pay.alajembapaul.cv/pay/${envelopeId}`, {
+        headers: { Accept: "text/html" },
+      }),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(payHtmlResp.status).toBe(402);
+    expect(payHtmlResp.headers.get("x-content-type-options")).toBe("nosniff");
+    const payHtml = await payHtmlResp.text();
+    expect(payHtml).not.toContain("<script>alert(1)</script>");
+    expect(payHtml).not.toContain("<img src=x onerror=alert(2)>");
+    expect(payHtml).not.toContain("<script>alert(3)</script>");
+    expect(payHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(payHtml).toContain("&lt;img src=x onerror=alert(2)&gt;");
+  });
+
+  it("POST /api/demo rejects oversized payloads (413), invalid fields (400), invalid PAY_DOMAIN (503), and rate limits (429)", async () => {
+    const gatewayEnv = makeGatewayEnv({ PAY_DOMAIN: "alajembapaul.cv" });
+
+    // Oversized raw JSON (>16 KiB) -> 413
+    const hugeResp = await worker.fetch(
+      new Request("https://pay.alajembapaul.cv/api/demo", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.20",
+        },
+        body: JSON.stringify({
+          from: "alice@example.com",
+          subject: "Big",
+          body: "x".repeat(20_000),
+        }),
+      }),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(hugeResp.status).toBe(413);
+
+    // Body > 4000 chars (still < 16 KiB JSON) -> 400
+    const longBodyResp = await worker.fetch(
+      new Request("https://pay.alajembapaul.cv/api/demo", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.21",
+        },
+        body: JSON.stringify({
+          from: "alice@example.com",
+          subject: "Long body",
+          body: "a".repeat(4001),
+        }),
+      }),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(longBodyResp.status).toBe(400);
+
+    // Invalid email / CRLF injection / missing fields -> 400
+    const badInputs = [
+      { from: "not-an-email", subject: "Hi", body: "Hello" },
+      { from: "alice@example.com\r\nBcc:evil@x.com", subject: "Hi", body: "Hello" },
+      { from: "alice@example.com", subject: "", body: "Hello" },
+      { from: "alice@example.com", subject: "Hi", body: "" },
+      { from: "alice@example.com", subject: "s".repeat(201), body: "Hello" },
+    ];
+    for (let i = 0; i < badInputs.length; i++) {
+      const resp = await worker.fetch(
+        new Request("https://pay.alajembapaul.cv/api/demo", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": `203.0.113.${30 + i}`,
+          },
+          body: JSON.stringify(badInputs[i]),
+        }),
+        gatewayEnv,
+        dummyCtx
+      );
+      expect(resp.status).toBe(400);
+    }
+
+    // Malformed JSON -> 400
+    const badJsonResp = await worker.fetch(
+      new Request("https://pay.alajembapaul.cv/api/demo", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.40",
+        },
+        body: "{not-json",
+      }),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(badJsonResp.status).toBe(400);
+
+    // stamp.local PAY_DOMAIN fails closed with 503
+    const localDomainResp = await worker.fetch(
+      new Request("https://pay.alajembapaul.cv/api/demo", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": "203.0.113.41",
+        },
+        body: JSON.stringify({
+          from: "alice@example.com",
+          subject: "Hi",
+          body: "Hello",
+        }),
+      }),
+      makeGatewayEnv({ PAY_DOMAIN: "stamp.local" }),
+      dummyCtx
+    );
+    expect(localDomainResp.status).toBe(503);
+
+    // Rate limiting: 11th request from same IP within 1 minute -> 429
+    const rateIp = "203.0.113.99";
+    for (let i = 0; i < 10; i++) {
+      const ok = await worker.fetch(
+        new Request("https://pay.alajembapaul.cv/api/demo", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "cf-connecting-ip": rateIp,
+          },
+          body: JSON.stringify({
+            from: "alice@example.com",
+            subject: `Msg ${i}`,
+            body: "Rate limit check",
+          }),
+        }),
+        gatewayEnv,
+        dummyCtx
+      );
+      expect(ok.status).toBe(201);
+    }
+    const blocked = await worker.fetch(
+      new Request("https://pay.alajembapaul.cv/api/demo", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "cf-connecting-ip": rateIp,
+        },
+        body: JSON.stringify({
+          from: "alice@example.com",
+          subject: "Msg 10",
+          body: "Should be rate limited",
+        }),
+      }),
+      gatewayEnv,
+      dummyCtx
+    );
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("retry-after")).not.toBeNull();
   });
 });

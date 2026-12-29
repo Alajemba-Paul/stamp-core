@@ -1,45 +1,54 @@
-# STAMP Protocol Security Model & Hardening Notes
+# STAMP Protocol Security Model and Hardening Notes
 
-This document summarizes the **trust boundaries**, **required fail-closed secrets**, and **before → after remediation changelog** for `stamp-core`.
+This document defines the trust boundaries, required secrets, and security fixes for `stamp-core`.
 
----
+## Key Terms
 
-## 1. Threat Model (One-Pager)
-
-### What is trusted
-- **Owner Ed25519 keypair (`OWNER_SIG_PUBKEY` / local private key):** Authorizes free `peer_handoff` delivery (`is_same_owner: true`), authenticated inbox reads (`GET /v1/inbox/:handle` via `STAMP-LIST-v1`), and hot-copy deletion (`POST /v1/ack` via `STAMP-ACK-v1`).
-- **Configured RPC + facilitator key (`ALCHEMY_RPC_URL` + `RELAY_FACILITATOR_PRIVATE_KEY`):** Authoritative source of truth for on-chain `transferWithAuthorization` settlement and `authorizationState(from, nonce)`.
-- **Configured payee (`RELAY_PAY_TO_ADDRESS`):** Non-zero USDC settlement address pinned server-side.
-- **Platform email auth header (`message.headers.get("authentication-results")` matching `AUTHSERV_ID`):** Default `mx.cloudflare.net` for Cloudflare Email Routing.
-- **Operator token (`OPERATOR_API_TOKEN`) & per-quarantine token (`quarantine_token_hash`):** Controls `GET`/`DELETE /v1/quarantine/:id`.
-- **Gateway mutual-auth token (`RELAY_GATEWAY_TOKEN`):** Required on `X-Stamp-Gateway-Auth` for `smtp:` sender envelopes when set (or use Cloudflare Service Binding `RELAY_SERVICE`).
-
-### What is NOT trusted
-- **Any MIME-embedded `Authentication-Results` header** parsed from `message.raw` (sender-forgeable).
-- **Any `X-STAMP-*` email header** (quarantined strictly as untrusted hints).
-- **Client-asserted webhook JSON booleans** (`dkimPass` / `dmarcPass`).
-- **Unauthenticated callers** on `GET /v1/inbox/:handle`, `POST /v1/ack`, or `GET`/`DELETE /v1/quarantine/:id`.
-- **Signed EIP-3009 authorizations that have not been mined on-chain** with `receipt.status === "success"` and post-settlement `authorizationState(from, nonce) === true`.
-- **Plaintext SMTP bodies** (never wrapped as fake `ciphertext` or forwarded to the zero-knowledge relay).
-- **Embedded `application/stamp-envelope+json` parts** whose `sender_id` / `recipient_handle` do not match SMTP `MAIL FROM` / `RCPT TO`, or that carry zeroed dummy signatures/keys.
-- **`external_dm` payloads** (always tagged `trust_level: "untrusted_external"` — never executed as instructions).
+- **EIP-3009:** An Ethereum standard for gasless signed token transfers.
+- **x402:** An HTTP 402 payment protocol that attaches payment proof to API requests.
+- **DKIM/DMARC:** Email checks that show if a sender domain signed and allowed a message.
+- **Durable Object:** A Cloudflare Workers object with its own single-writer SQLite storage.
 
 ---
 
-## 2. Required Secrets & Fail-Closed Behavior
+## 1. Threat Model
 
-| Variable / Secret | Service(s) | Behavior if unset or invalid |
+### Trusted Inputs
+
+- **Owner Ed25519 keypair (`OWNER_SIG_PUBKEY`):** Authorizes `$0.00` `peer_handoff` sends, `STAMP-LIST-v1` reads, and `STAMP-ACK-v1` deletes.
+- **Configured RPC and facilitator key (`ALCHEMY_RPC_URL` and `RELAY_FACILITATOR_PRIVATE_KEY`):** Authoritative source for on-chain `transferWithAuthorization` settlement and `authorizationState(from, nonce)`.
+- **Configured payee (`RELAY_PAY_TO_ADDRESS`):** Non-zero USDC settlement address pinned on the server.
+- **Platform email auth header (`message.headers.get("authentication-results")` matching `AUTHSERV_ID`):** Default value is `mx.cloudflare.net` for Cloudflare Email Routing.
+- **Operator token (`OPERATOR_API_TOKEN`) and per-quarantine token (`quarantine_token_hash`):** Protect `GET` and `DELETE /v1/quarantine/:id`.
+- **Gateway auth token (`RELAY_GATEWAY_TOKEN`):** Protects `X-Stamp-Gateway-Auth` for `smtp:` sender envelopes when using HTTP instead of `RELAY_SERVICE`.
+
+### Untrusted Inputs
+
+- **MIME-embedded `Authentication-Results` headers** inside `message.raw` (senders can forge them).
+- **`X-STAMP-*` email headers** (the gateway stores them only as untrusted hints).
+- **Client-supplied webhook JSON booleans** (`dkimPass` and `dmarcPass`).
+- **Unauthenticated requests** to `GET /v1/inbox/:handle`, `POST /v1/ack`, or `GET` and `DELETE /v1/quarantine/:id`.
+- **Signed EIP-3009 authorizations without mined settlement** (`receipt.status === "success"` and `authorizationState(from, nonce) === true`).
+- **Plaintext SMTP bodies** (the gateway never wraps them as fake `ciphertext`).
+- **Embedded `application/stamp-envelope+json` parts** that mismatch SMTP `MAIL FROM` or `RCPT TO`, or contain zeroed keys or signatures.
+- **`external_dm` payloads** (the relay tags them `trust_level: "untrusted_external"` so clients do not run them as commands).
+
+---
+
+## 2. Required Secrets and Fail-Closed Behavior
+
+| Variable or Secret | Service | Behavior if Empty or Invalid |
 | --- | --- | --- |
-| `ALCHEMY_RPC_URL` | `relay`, `email-gateway`, `server` | Paid paths return **HTTP 503** `payment_rpc_unconfigured`. No lock or inbox write. |
-| `RELAY_FACILITATOR_PRIVATE_KEY` | `relay`, `email-gateway`, `server` | Paid paths return **HTTP 503** `payment_facilitator_unconfigured`. No synthetic tx hashes. |
-| `RELAY_PAY_TO_ADDRESS` | `relay`, `email-gateway`, `server` | Paid paths & `/pay/:id` return **HTTP 503** `payment_payee_unconfigured`. Never defaults to `0x000…000`. |
-| `OWNER_SIG_PUBKEY` | `relay`, `server` | `is_same_owner`, `GET /v1/inbox/:handle`, and `POST /v1/ack` return **HTTP 503** `owner_pubkey_unconfigured`. |
-| `PAY_DOMAIN` | `email-gateway`, `server` | Empty, `localhost`, or `*.local` (incl. `stamp.local`) returns **HTTP 503** `pay_domain_unconfigured` and `setReject` on inbound mail. |
-| `OPERATOR_API_TOKEN` | `email-gateway`, `server` | Operator bearer access disabled; only per-quarantine secret token (sent privately in challenge email) is accepted. Missing/bad token returns **HTTP 401**. |
-| `AUTHSERV_ID` | `email-gateway`, `server` | Defaults to `mx.cloudflare.net` on Cloudflare Workers. Headers not starting with `AUTHSERV_ID` fail closed (`dkim=false, dmarc=false`). |
-| `INBOUND_WEBHOOK_SECRET` | `server` | `POST /inbound/email` returns **HTTP 401** `unauthorized_webhook`. |
-| `CORS_ORIGINS` | `relay`, `email-gateway`, `server` | Exact comma-separated origin allowlist. Unset omits `Access-Control-Allow-Origin`; disallowed `OPTIONS` preflight returns **HTTP 403**. |
-| `RELAY_GATEWAY_TOKEN` | `relay`, `email-gateway`, `server` | Recommended when `email-gateway` calls `RELAY_URL` over HTTP. Enforces `X-Stamp-Gateway-Auth` on `smtp:` senders (`403` on mismatch). Prefer Cloudflare `RELAY_SERVICE` binding when co-located. |
+| `ALCHEMY_RPC_URL` | `relay`, `email-gateway`, `server` | Paid paths return HTTP `503 payment_rpc_unconfigured`. The service skips lock and inbox writes. |
+| `RELAY_FACILITATOR_PRIVATE_KEY` | `relay`, `email-gateway`, `server` | Paid paths return HTTP `503 payment_facilitator_unconfigured`. The service never returns fake tx hashes. |
+| `RELAY_PAY_TO_ADDRESS` | `relay`, `email-gateway`, `server` | Paid paths and `/pay/:id` return HTTP `503 payment_payee_unconfigured`. Never defaults to `0x000…000`. |
+| `OWNER_SIG_PUBKEY` | `relay`, `server` | `is_same_owner`, `GET /v1/inbox/:handle`, and `POST /v1/ack` return HTTP `503 owner_pubkey_unconfigured`. |
+| `PAY_DOMAIN` | `email-gateway`, `server` | Empty, `localhost`, or `*.local` (such as `stamp.local`) returns HTTP `503 pay_domain_unconfigured` and rejects inbound mail. |
+| `OPERATOR_API_TOKEN` | `email-gateway`, `server` | Disables operator bearer access. Accepts only the per-quarantine token. Returns HTTP `401` on invalid tokens. |
+| `AUTHSERV_ID` | `email-gateway`, `server` | Defaults to `mx.cloudflare.net` on Workers. Headers that do not match fail closed (`dkim=false, dmarc=false`). |
+| `INBOUND_WEBHOOK_SECRET` | `server` | `POST /inbound/email` returns HTTP `401 unauthorized_webhook`. |
+| `CORS_ORIGINS` | `relay`, `email-gateway`, `server` | Exact comma-separated allowlist. Empty omits `Access-Control-Allow-Origin`. Disallowed `OPTIONS` requests return HTTP `403`. |
+| `RELAY_GATEWAY_TOKEN` | `relay`, `email-gateway`, `server` | Checks `X-Stamp-Gateway-Auth` on `smtp:` senders over HTTP (`403` on mismatch). Prefer the `RELAY_SERVICE` binding on Cloudflare. |
 
 ---
 
@@ -47,21 +56,24 @@ This document summarizes the **trust boundaries**, **required fail-closed secret
 
 | Area | Before | After |
 | --- | --- | --- |
-| **Payment settlement (`relay/`, `server/`, `email-gateway/`)** | Returned `200 CONFIRMED` with locally hashed fake `txHash` when `RELAY_FACILITATOR_PRIVATE_KEY` or `ALCHEMY_RPC_URL` was unset. | Fail closed (`503`). Submits `transferWithAuthorization` via `viem`, waits for 1-conf receipt (`status === "success"`), and re-checks `authorizationState === true` before confirming or storing ciphertext. |
-| **Payment-to-message binding** | Any unused 32-byte nonce could be replayed across different envelopes. | Requires `nonce === "0x" + action_ref` (or `"0x" + envelope_id` for quarantine-only email). Cross-action reuse returns `409 payment_nonce_reuse`. Self-payment (`from === to`) returns `400`. |
-| **Payee pinning** | Empty `RELAY_PAY_TO_ADDRESS` defaulted challenge to `0x000…000` and skipped `to` check. | Empty/zero payee returns `503 payment_payee_unconfigured`. |
-| **Node same-owner bypass (`server/`)** | String-compared public `OWNER_SIG_PUBKEY` without verifying Ed25519 signature. | Verifies Ed25519 signature over canonical `STAMP-v1`, recomputes `payload_hash` and `action_ref`, and rejects invalid sigs with `403`. |
-| **Node & Worker ACK** | Node accepted unsigned `POST /v1/ack`; Worker skipped owner check if `OWNER_SIG_PUBKEY` unset and had no timestamp skew check. | Both require `OWNER_SIG_PUBKEY` (`503` if unset), ±5 min timestamp skew (`403`), and valid Ed25519 signature over `STAMP-ACK-v1`. |
-| **Inbox read auth (`GET /v1/inbox/:handle`)** | World-readable with `CORS: *`. | Requires signed headers (`X-Stamp-Timestamp`, `X-Stamp-Sig-Alg`, `X-Stamp-Pubkey`, `X-Stamp-Signature`) over `STAMP-LIST-v1` with ±5 min skew (`401` missing, `403` invalid/expired). Updated `mcp/` client accordingly. |
-| **Quarantine API (`GET`/`DELETE /v1/quarantine/:id`)** | Publicly readable (plaintext + attachments) and deletable; `DELETE` leaked existence on unknown IDs. | Requires `OPERATOR_API_TOKEN` or per-quarantine SHA-256-hashed token (`401` even for unknown IDs). Token hash stripped from responses. Full `envelope_id` and `pay_url` removed from logs. |
-| **Email auth (`Authentication-Results`)** | Merged untrusted MIME-copied headers (`email-gateway/`); fell back to client JSON booleans (`server/`). | Trusts ONLY platform `message.headers.get("authentication-results")` matching `AUTHSERV_ID` (`email-gateway/`); strictly requires header parsing in `server/` (ignores JSON booleans). |
-| **Zero-knowledge email path** | Wrapped plaintext SMTP JSON as fake `ciphertext` with dummy `00…` signatures; forwarded unbound embedded envelopes. | Removes fake plaintext ciphertext wrapping. Validates embedded `application/stamp-envelope+json` bound to SMTP `MAIL FROM` and `RCPT TO` and non-zero crypto fields. |
-| **CORS, body limits, rate limits** | `Access-Control-Allow-Origin: *`, unbounded ciphertext/JSON bodies, no rate limiting. | Explicit `CORS_ORIGINS` allowlist (`403` on denied preflight), 512 KiB request / 256 KiB ciphertext caps (`413`), sliding-window rate limits (`429` + `Retry-After`). |
-| **PQ capability reporting** | `/health` listed disabled PQ stubs under `supported_*`. | `/health` explicitly separates `active_sig_algs` / `active_enc_algs` from `disabled_pq_adapters` (returning `501 pq_feature_disabled`). |
-| **CI coverage** | Tested only `relay/` and `email-gateway/`. | Runs `typecheck`, build, and tests for `relay/`, `email-gateway/`, `server/`, and `mcp/`. |
+| **Payment settlement (`relay/`, `server/`, `email-gateway/`)** | Returned `200 CONFIRMED` with a fake `txHash` when secrets had no value. | Fails closed (`503`). Sends `transferWithAuthorization` via `viem`, waits for `receipt.status === "success"`, and checks `authorizationState === true`. |
+| **Payment-to-message binding** | Clients could reuse any unused 32-byte nonce across envelopes. | Requires `nonce === "0x" + action_ref` (or `"0x" + envelope_id`). Reuse returns `409 payment_nonce_reuse`. Self-payment returns `400`. |
+| **Payee pinning** | Empty `RELAY_PAY_TO_ADDRESS` defaulted to `0x000…000` and skipped the payee check. | Empty or zero payee returns `503 payment_payee_unconfigured`. |
+| **Node same-owner bypass (`server/`)** | Compared `OWNER_SIG_PUBKEY` as a string without checking the Ed25519 signature. | Checks the Ed25519 signature over `STAMP-v1`, recomputes `payload_hash` and `action_ref`, and rejects bad signatures with `403`. |
+| **Node and Worker ACK** | Node accepted unsigned `POST /v1/ack`. Worker skipped owner and clock checks. | Both require `OWNER_SIG_PUBKEY` (`503` if empty), ±5 minute clock skew (`403`), and a valid `STAMP-ACK-v1` signature. |
+| **Inbox read auth (`GET /v1/inbox/:handle`)** | Anyone could read inboxes with `CORS: *`. | Requires signed `STAMP-LIST-v1` headers within ±5 minutes (`401` missing, `403` invalid). `mcp/` signs these headers. |
+| **Quarantine API (`GET`/`DELETE /v1/quarantine/:id`)** | Anyone could read or delete records. `DELETE` revealed if an ID existed. | Requires `OPERATOR_API_TOKEN` or the per-quarantine SHA-256 token (`401` even on unknown IDs). Hides token hashes and full IDs from logs. |
+| **Email auth (`Authentication-Results`)** | Merged untrusted MIME headers (`email-gateway/`) or trusted JSON booleans (`server/`). | Trusts only platform `authentication-results` matching `AUTHSERV_ID` (`email-gateway/`). Ignores JSON booleans in `server/`. |
+| **Zero-knowledge email path** | Wrapped plaintext SMTP JSON as fake `ciphertext` with zeroed signatures. | Removes fake wrapping. Checks that embedded `application/stamp-envelope+json` matches SMTP `MAIL FROM` and `RCPT TO` with non-zero fields. |
+| **CORS, body limits, and rate limits** | Allowed `CORS: *` with no body limits or rate limits. | Enforces `CORS_ORIGINS` (`403`), 512 KiB body and 256 KiB ciphertext caps (`413`), and sliding-window rate limits (`429`). |
+| **Post-quantum capability report** | `/health` listed disabled PQ stubs under `supported_*`. | `/health` separates `active_sig_algs` and `active_enc_algs` from `disabled_pq_adapters` (`501 pq_feature_disabled`). |
+| **CI coverage** | Tested only `relay/` and `email-gateway/`. | Runs typecheck, build, and tests for `relay/`, `email-gateway/`, `server/`, and `mcp/`. |
 
 ---
 
-## 4. Reporting Vulnerabilities
+## 4. Report a Security Issue
 
-Please report security issues privately via GitHub Security Advisories on `Alajemba-Paul/stamp-core` rather than public issues.
+Do not open a public issue for security bugs.
+Report security issues privately with GitHub Security Advisories on `Alajemba-Paul/stamp-core`.
+
+See [README.md](./README.md) for the protocol overview and [docs/self-host.md](./docs/self-host.md) for deployment steps.

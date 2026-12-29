@@ -11,6 +11,7 @@ import {
   verifyTransferWithAuthorizationSignature,
 } from "../../relay/src/eip3009";
 import { renderCheckoutHtml } from "./checkout";
+import { renderSandboxHtml } from "./sandbox";
 
 export interface Env {
   QUARANTINE_DO: DurableObjectNamespace<QuarantineDO>;
@@ -146,6 +147,14 @@ const DEFAULT_RELAY_URL = "https://stamp-relay.paulthepundit.workers.dev";
 const DEFAULT_AUTHSERV_ID = "mx.cloudflare.net";
 const MAX_RAW_EMAIL_BYTES = 10 * 1024 * 1024; // 10 MiB safety cap
 const MAX_SETTLE_BODY_BYTES = 16 * 1024; // 16 KiB safety cap
+const MAX_DEMO_BODY_BYTES = 16 * 1024; // 16 KiB safety cap
+const MAX_DEMO_FROM_LENGTH = 254;
+const MAX_DEMO_SUBJECT_LENGTH = 200;
+const MAX_DEMO_TEXT_LENGTH = 4000;
+const DEMO_RECIPIENT = "demo@alajembapaul.cv";
+const DEMO_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const HTML_CSP_HEADER =
+  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'";
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const SUPPORTED_NETWORKS = new Set(["eip155:84532", "eip155:8453"]);
 const EVM_ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
@@ -1348,8 +1357,7 @@ async function handleGetPay(
   );
   const payTo = env.RELAY_PAY_TO_ADDRESS.trim();
   const requiredNonce = getRequiredNonceForRecord(record);
-  const cspHeader =
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'";
+  const cspHeader = HTML_CSP_HEADER;
 
   if (record.payment_status === "SETTLED") {
     if (wantsHtml) {
@@ -1854,6 +1862,212 @@ async function handleSettlePay(
   );
 }
 
+function handleGetSandbox(env: Env): Response {
+  const domainValid = isValidPayDomain(env);
+  const ttlHoursRaw = Number(env.QUARANTINE_TTL_HOURS ?? DEFAULT_TTL_HOURS);
+  const ttlHours =
+    Number.isFinite(ttlHoursRaw) && ttlHoursRaw > 0 ? ttlHoursRaw : DEFAULT_TTL_HOURS;
+
+  const html = renderSandboxHtml({
+    payDomain: domainValid.ok ? domainValid.domain : null,
+    demoRecipient: DEMO_RECIPIENT,
+    amountAtomic: env.DEFAULT_PRICE_USDC || "50000",
+    network: env.DEFAULT_NETWORK || "eip155:84532",
+    ttlHours,
+  });
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-security-policy": HTML_CSP_HEADER,
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+async function handlePostDemo(
+  request: Request,
+  env: Env,
+  corsHeaders: Record<string, string>
+): Promise<Response> {
+  const clientIp = getClientIp(request);
+  const ipLimit = checkRateLimit(`demo:ip:${clientIp}`, 10, 60_000);
+  if (!ipLimit.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", message: "Too many demo requests. Please wait a minute." },
+      429,
+      corsHeaders,
+      { "Retry-After": String(ipLimit.retryAfterSec) }
+    );
+  }
+
+  const contentLen = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLen) && contentLen > MAX_DEMO_BODY_BYTES) {
+    return jsonResponse(
+      { error: "payload_too_large", message: "Demo request body exceeds 16 KiB limit." },
+      413,
+      corsHeaders
+    );
+  }
+
+  let rawText = "";
+  if (request.body) {
+    try {
+      const bytes = await readStreamWithLimit(request.body, MAX_DEMO_BODY_BYTES);
+      rawText = TEXT_DECODER.decode(bytes);
+    } catch {
+      return jsonResponse(
+        { error: "payload_too_large", message: "Demo request body exceeds 16 KiB limit." },
+        413,
+        corsHeaders
+      );
+    }
+  } else {
+    rawText = await request.text();
+    if (TEXT_ENCODER.encode(rawText).byteLength > MAX_DEMO_BODY_BYTES) {
+      return jsonResponse(
+        { error: "payload_too_large", message: "Demo request body exceeds 16 KiB limit." },
+        413,
+        corsHeaders
+      );
+    }
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(rawText);
+  } catch {
+    return jsonResponse(
+      { error: "invalid_json", message: "Request body must be valid JSON." },
+      400,
+      corsHeaders
+    );
+  }
+
+  if (!isRecord(parsedBody)) {
+    return jsonResponse(
+      { error: "invalid_request", message: "Request body must be a JSON object." },
+      400,
+      corsHeaders
+    );
+  }
+
+  const from = typeof parsedBody.from === "string" ? parsedBody.from.trim() : "";
+  const subject = typeof parsedBody.subject === "string" ? parsedBody.subject.trim() : "";
+  const body = typeof parsedBody.body === "string" ? parsedBody.body.trim() : "";
+
+  if (!from || from.length > MAX_DEMO_FROM_LENGTH || /[\r\n]/.test(from) || !DEMO_EMAIL_PATTERN.test(from)) {
+    return jsonResponse(
+      { error: "invalid_from", message: "Provide a valid sender email address (max 254 chars)." },
+      400,
+      corsHeaders
+    );
+  }
+  if (!subject || subject.length > MAX_DEMO_SUBJECT_LENGTH) {
+    return jsonResponse(
+      { error: "invalid_subject", message: "Subject is required (max 200 chars)." },
+      400,
+      corsHeaders
+    );
+  }
+  if (!body || body.length > MAX_DEMO_TEXT_LENGTH) {
+    return jsonResponse(
+      { error: "invalid_body", message: "Message body is required (max 4000 chars)." },
+      400,
+      corsHeaders
+    );
+  }
+
+  const domainValid = isValidPayDomain(env);
+  if (!domainValid.ok) {
+    return jsonResponse(
+      {
+        error: "pay_domain_unconfigured",
+        message: "PAY_DOMAIN must be configured to a valid public hostname.",
+      },
+      503,
+      corsHeaders
+    );
+  }
+
+  const envelopeId = await sha256Hex(
+    `${from}|${DEMO_RECIPIENT}|demo|${crypto.randomUUID()}`
+  );
+  const payUrl = buildPayUrl(envelopeId, env);
+  if (!payUrl) {
+    return jsonResponse(
+      {
+        error: "pay_domain_unconfigured",
+        message: "PAY_DOMAIN must be configured to a valid public hostname.",
+      },
+      503,
+      corsHeaders
+    );
+  }
+
+  const quarantineToken = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+  const quarantineTokenHash = await sha256Hex(quarantineToken);
+  const demoMessageId = `<demo-${envelopeId.slice(0, 16)}@${domainValid.domain}>`;
+  const threadInfo = await deriveEmailThreadIds({
+    messageId: demoMessageId,
+    inReplyTo: null,
+    referencesHeader: null,
+    mailFrom: from,
+    rcptTo: DEMO_RECIPIENT,
+  });
+
+  const authResults: EmailAuthResults = {
+    dkim_pass: true,
+    dmarc_pass: true,
+    authserv_id_matched: false,
+    raw_headers: ["demo-sandbox; dkim=pass; dmarc=pass; source=hosted-sandbox"],
+  };
+
+  const ttlMs = resolveTtlMs(env);
+  const stub = env.QUARANTINE_DO.getByName(`quarantine:${envelopeId}`);
+  const stored = await stub.storeQuarantinedEmail({
+    envelope_id: envelopeId,
+    quarantine_token_hash: quarantineTokenHash,
+    mail_from: from,
+    rcpt_to: DEMO_RECIPIENT,
+    message_id: demoMessageId,
+    in_reply_to: null,
+    references_first: null,
+    thread_id: threadInfo.thread_id,
+    subject,
+    from_address: from,
+    to_addresses: [DEMO_RECIPIENT],
+    text_body: body,
+    html_body: null,
+    stamp_envelope_json: "",
+    has_embedded_stamp_envelope: false,
+    auth_results: authResults,
+    untrusted_stamp_hints: { "x-stamp-demo": "true" },
+    attachments: [],
+    ttl_ms: ttlMs,
+  });
+
+  console.log(
+    JSON.stringify({
+      event: "demo_quarantine_created",
+      envelope_id_prefix: envelopeId.slice(0, 12),
+      expires_at: stored.expires_at,
+    })
+  );
+
+  return jsonResponse(
+    {
+      ok: true,
+      envelope_id: envelopeId,
+      pay_url: payUrl,
+      expires_at: stored.expires_at,
+    },
+    201,
+    corsHeaders
+  );
+}
+
 export default {
   async email(
     message: ForwardableEmailMessage,
@@ -1892,6 +2106,14 @@ export default {
         );
       }
       return new Response(null, { status: 204, headers: corsHeaders });
+    }
+
+    if (request.method === "GET" && pathname === "/") {
+      return handleGetSandbox(env);
+    }
+
+    if (request.method === "POST" && pathname === "/api/demo") {
+      return await handlePostDemo(request, env, corsHeaders);
     }
 
     if (request.method === "GET" && pathname === "/health") {

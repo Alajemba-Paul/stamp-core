@@ -13,17 +13,17 @@ class_name = "QuarantineDO"
 tag = "v1"
 new_sqlite_classes = ["QuarantineDO"]
 
-# Optional Cloudflare Service Binding to stamp-relay (uncomment when deploying together):
-# [[services]]
-# binding = "RELAY_SERVICE"
-# service = "stamp-relay"
+# Cloudflare Service Binding to stamp-relay:
+[[services]]
+binding = "RELAY_SERVICE"
+service = "stamp-relay"
 
 [vars]
 QUARANTINE_TTL_HOURS = "48"
 DEFAULT_NETWORK = "eip155:84532"
 DEFAULT_PRICE_USDC = "50000"
-# MUST be set to a real public hostname before production deploy (stamp.local fails closed with 503):
-PAY_DOMAIN = ""
+# Public hostname for checkout links (stamp.local fails closed with 503):
+PAY_DOMAIN = "alajembapaul.cv"
 AUTHSERV_ID = "mx.cloudflare.net"
 RELAY_URL = "https://stamp-relay.paulthepundit.workers.dev"
 ALLOWLIST_SENDERS = ""
@@ -39,8 +39,7 @@ PRIVY_APP_ID = ""
 # - RELAY_GATEWAY_TOKEN            (shared secret sent on X-Stamp-Gateway-Auth when calling RELAY_URL over HTTP)
 # - CORS_ORIGINS                   (comma-separated exact origins allowlist)
 #
-# Strongly preferred when both Workers run on the same Cloudflare account:
-# uncomment [[services]] above to bind RELAY_SERVICE directly instead of public HTTP.
+# RELAY_SERVICE [[services]] binding is enabled above for direct Worker-to-Worker calls.
 
 [observability]
 enabled = true
