@@ -1,0 +1,194 @@
+.hero-68 {
+  --bg: #050507;
+  --ink: #eef2f7;
+  --lede: #9aa4b4;
+  --btn-bg: #22d3ee;
+  --btn-fg: #041016;
+  --btn-hover: #06b6d4;
+  --line: rgba(238, 242, 247, 0.08);
+  --wrap: 1180px;
+  --gut: 28px;
+  color-scheme: dark;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100dvh;
+  position: relative;
+  isolation: isolate;
+}
+
+.hero-68,
+.hero-68 * {
+  box-sizing: border-box;
+}
+.hero-68 a {
+  text-decoration: none;
+}
+.hero-68 .hero {
+  position: relative;
+  min-height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.hero-68 .wrap {
+  width: min(var(--wrap), 100% - 40px);
+  margin-inline: auto;
+}
+
+/* Ruled grid lines from originkit hero-68 */
+.hero-68 .grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.hero-68 .cols {
+  height: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--gut);
+}
+.hero-68 .cols i {
+  position: relative;
+  border-inline: 1px solid var(--line);
+}
+.hero-68 .cols i:has(> div) {
+  border: 0;
+}
+.hero-68 .hline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px solid var(--line);
+}
+
+/* Nav */
+.hero-68 .nav {
+  position: relative;
+  z-index: 10;
+  height: 76px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(5, 5, 7, 0.55);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.hero-68 .nav-inner {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+.hero-68 .logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  font-size: 14px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink);
+}
+.hero-68 .links {
+  display: flex;
+  gap: 28px;
+  font-size: 13.5px;
+  color: var(--lede);
+}
+.hero-68 .links a:hover {
+  color: var(--ink);
+}
+.hero-68 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-radius: 8px;
+  font-weight: 600;
+  transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1), background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), border-color 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.hero-68 .btn:active {
+  transform: scale(0.97);
+}
+.hero-68 .btn-sm {
+  height: 40px;
+  padding: 0 16px;
+  font-size: 13px;
+  border: 1px solid var(--line);
+  background: rgba(10, 11, 15, 0.8);
+  color: var(--ink);
+}
+.hero-68 .btn-sm:hover {
+  border-color: rgba(238, 242, 247, 0.24);
+}
+.hero-68 .btn-lg {
+  height: 56px;
+  padding: 0 24px;
+  font-size: 15px;
+  background: var(--btn-bg);
+  color: var(--btn-fg);
+}
+.hero-68 .btn-lg:hover {
+  background: var(--btn-hover);
+}
+
+/* Main hero content */
+.hero-68 .content {
+  position: relative;
+  z-index: 10;
+  padding: 48px 0 56px;
+}
+.hero-68 .hero-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+  gap: 32px;
+  align-items: center;
+  margin-bottom: 32px;
+}
+.hero-68 .headline {
+  font-family: "Funnel", "Geist", ui-sans-serif, system-ui, sans-serif;
+  font-size: clamp(40px, 6vw, 76px);
+  line-height: 1.02;
+  font-weight: 500;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+  color: var(--ink);
+}
+.hero-68 .cta-row {
+  border-block: 1px solid var(--line);
+  padding: 20px 0;
+  background: rgba(5, 5, 7, 0.45);
+}
+.hero-68 .cta-inner {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 28px;
+  align-items: center;
+}
+.hero-68 .lede {
+  max-width: 52ch;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--lede);
+}
+
+@media (max-width: 900px) {
+  .hero-68 .links,
+  .hero-68 .cols i:nth-child(2) {
+    display: none;
+  }
+  .hero-68 .hero-top {
+    grid-template-columns: 1fr;
+    gap: 24px;
+    margin-bottom: 24px;
+  }
+  .hero-68 .cta-inner {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+  .hero-68 .btn-lg {
+    width: fit-content;
+  }
+}

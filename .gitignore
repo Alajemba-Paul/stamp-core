@@ -25,3 +25,9 @@ coverage/
 # Logs & OS junk
 *.log
 .DS_Store
+
+# Originkit agent scratch
+.originkit/
+site/.originkit/
+site/node_modules/
+site/dist/
