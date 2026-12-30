@@ -9,56 +9,59 @@ interface StampGateProps {
 }
 
 const PARTICLES = [
-  { x: 0, y: -56, color: "#f5c542", r: 2.8, delay: 0 },
-  { x: 48, y: -28, color: "#22d3ee", r: 2.4, delay: 0.03 },
-  { x: 48, y: 28, color: "#f5c542", r: 2.8, delay: 0.06 },
-  { x: 0, y: 56, color: "#22d3ee", r: 2.4, delay: 0.09 },
-  { x: -48, y: 28, color: "#f5c542", r: 2.4, delay: 0.04 },
-  { x: -48, y: -28, color: "#22d3ee", r: 2.8, delay: 0.07 },
+  { x: 0, y: -56, color: "var(--color-gold)", r: 2.8, delay: 0 },
+  { x: 48, y: -28, color: "var(--color-cyan)", r: 2.4, delay: 0.03 },
+  { x: 48, y: 28, color: "var(--color-gold)", r: 2.8, delay: 0.06 },
+  { x: 0, y: 56, color: "var(--color-cyan)", r: 2.4, delay: 0.09 },
+  { x: -48, y: 28, color: "var(--color-gold)", r: 2.4, delay: 0.04 },
+  { x: -48, y: -28, color: "var(--color-cyan)", r: 2.8, delay: 0.07 },
 ];
 
-const STATE_META: Record<GateState, { stroke: string; inner: string; coreText: string; badge: string; tone: string }> = {
+const STATE_META: Record<
+  GateState,
+  { stroke: string; inner: string; coreText: string; badge: string; tone: string }
+> = {
   idle: {
-    stroke: "#2a3342",
-    inner: "#22d3ee",
+    stroke: "var(--color-line)",
+    inner: "var(--color-cyan)",
     coreText: "GATE",
     badge: "Ready",
-    tone: "#8e98aa",
+    tone: "var(--color-muted)",
   },
   checking: {
-    stroke: "#22d3ee",
-    inner: "#22d3ee",
+    stroke: "var(--color-cyan)",
+    inner: "var(--color-cyan)",
     coreText: "CHK",
     badge: "Checking sender",
-    tone: "#22d3ee",
+    tone: "var(--color-cyan)",
   },
   held: {
-    stroke: "#f5c542",
-    inner: "#f5c542",
+    stroke: "var(--color-gold)",
+    inner: "var(--color-gold)",
     coreText: "$0.05",
     badge: "Held. Waiting for payment.",
-    tone: "#f5c542",
+    tone: "var(--color-gold)",
   },
   signing: {
-    stroke: "#22d3ee",
-    inner: "#f5c542",
+    stroke: "var(--color-cyan)",
+    inner: "var(--color-gold)",
     coreText: "SIGN",
     badge: "Verifying payment",
-    tone: "#22d3ee",
+    tone: "var(--color-cyan)",
   },
   unlocked: {
-    stroke: "#34d399",
-    inner: "#f5c542",
+    stroke: "var(--color-ok)",
+    inner: "var(--color-gold)",
     coreText: "OPEN",
     badge: "Payment signed. Message released.",
-    tone: "#34d399",
+    tone: "var(--color-ok)",
   },
   delivered: {
-    stroke: "#34d399",
-    inner: "#22d3ee",
+    stroke: "var(--color-ok)",
+    inner: "var(--color-cyan)",
     coreText: "SENT",
     badge: "Message delivered.",
-    tone: "#34d399",
+    tone: "var(--color-ok)",
   },
 };
 
@@ -94,7 +97,7 @@ export function StampGate({ state, size = "lg", label }: StampGateProps) {
           <motion.polygon
             points="90,26 146,58 146,122 90,154 34,122 34,58"
             fill="none"
-            stroke="#f5c542"
+            stroke="var(--color-gold)"
             strokeWidth="1.5"
             style={{ transformOrigin: "90px 90px" }}
             initial={{ opacity: 0.55, scale: 0.98 }}
@@ -106,7 +109,13 @@ export function StampGate({ state, size = "lg", label }: StampGateProps) {
         {/* Outer geometric seal */}
         <motion.polygon
           points="90,24 148,57 148,123 90,156 32,123 32,57"
-          fill={isHeld ? "rgba(245, 197, 66, 0.06)" : isOpen ? "rgba(52, 211, 153, 0.06)" : "rgba(10, 11, 15, 0.9)"}
+          fill={
+            isHeld
+              ? "var(--color-gold-dim)"
+              : isOpen
+                ? "var(--color-ok-dim)"
+                : "var(--color-panel)"
+          }
           stroke={meta.stroke}
           strokeWidth={size === "sm" ? 3 : 2}
           style={{ transformOrigin: "90px 90px" }}
@@ -143,7 +152,7 @@ export function StampGate({ state, size = "lg", label }: StampGateProps) {
           cx="90"
           cy="90"
           r={size === "sm" ? 24 : 26}
-          fill="#050507"
+          fill="var(--color-bg)"
           stroke={meta.stroke}
           strokeWidth={size === "sm" ? 2 : 1.25}
           animate={{ scale: reduced ? 1 : isOpen ? 1.06 : 1 }}
