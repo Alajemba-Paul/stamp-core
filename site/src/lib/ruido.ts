@@ -37,7 +37,8 @@ export function playSuccess() {
   void import("@anaarsonist/ruido")
     .then((m) => {
       try {
-        m.play?.("success", { emphasis: "soft" });
+        M.play?.("success");
+
       } catch {
         /* ignore */
       }
