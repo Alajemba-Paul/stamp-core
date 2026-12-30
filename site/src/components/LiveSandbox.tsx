@@ -103,7 +103,6 @@ export function LiveSandbox() {
   const [playing, setPlaying] = useState<boolean>(!reduced);
   const [sameOwnerFree, setSameOwnerFree] = useState<boolean>(false);
 
-  // Real /api/demo form state
   const [fromEmail, setFromEmail] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
@@ -227,6 +226,13 @@ export function LiveSandbox() {
     }
   }
 
+  const progressColor =
+    currentGateState === "held"
+      ? "var(--color-gold)"
+      : currentGateState === "delivered" || currentGateState === "unlocked"
+        ? "var(--color-ok)"
+        : "var(--color-cyan)";
+
   return (
     <section id="sandbox" className="border-t border-line-subtle bg-bg py-20 sm:py-24">
       <div className="mx-auto max-w-[1080px] px-5">
@@ -257,9 +263,7 @@ export function LiveSandbox() {
           </button>
         </div>
 
-        {/* Single clean outer panel (no nested bordered cards) */}
         <div className="rounded-2xl border border-line bg-surface p-5 sm:p-8">
-          {/* Segmented mode control + same-owner toggle */}
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div
               role="tablist"
@@ -323,38 +327,28 @@ export function LiveSandbox() {
 
           <p className="mt-3 text-[13px] text-muted">{activeMode.note}</p>
 
-          {/* Animated Flow Stage */}
           <div className="relative mt-6 border-y border-line-subtle py-8">
             <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3 sm:gap-6">
-              {/* Left node: Sender */}
               <div className="flex flex-col gap-1">
                 <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-muted">From</span>
                 <span className="text-[15px] font-semibold text-ink sm:text-[17px]">{activeMode.from}</span>
               </div>
 
-              {/* Center: Living Stamp Gate */}
               <div className="flex flex-col items-center">
                 <StampGate state={currentGateState} size="md" label={currentStatus} />
               </div>
 
-              {/* Right node: Receiver */}
               <div className="flex flex-col items-end gap-1 text-right">
                 <span className="font-mono text-[11px] uppercase tracking-[0.06em] text-muted">To</span>
                 <span className="text-[15px] font-semibold text-ink sm:text-[17px]">{activeMode.to}</span>
               </div>
             </div>
 
-            {/* Traveling message line */}
             <div className="relative mt-6 h-1.5 w-full overflow-hidden rounded-full bg-line-subtle" aria-hidden="true">
               <motion.div
                 className="h-full rounded-full"
                 style={{
-                  backgroundColor:
-                    currentGateState === "held"
-                      ? "#f5c542"
-                      : currentGateState === "delivered" || currentGateState === "unlocked"
-                        ? "#34d399"
-                        : "#22d3ee",
+                  backgroundColor: progressColor,
                   transformOrigin: "left center",
                 }}
                 animate={{
@@ -364,7 +358,6 @@ export function LiveSandbox() {
               />
             </div>
 
-            {/* Live status line + single action trigger */}
             <div className="mt-5 flex flex-wrap items-center justify-between gap-4">
               <motion.div
                 key={`${mode}-${stageIdx}-${sameOwnerFree}`}
@@ -410,7 +403,6 @@ export function LiveSandbox() {
               )}
             </div>
 
-            {/* 4 stage selector pills */}
             <div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-4" role="group" aria-label="Flow steps">
               {STAGES.map((st, idx) => {
                 const selected = idx === stageIdx;
@@ -434,7 +426,6 @@ export function LiveSandbox() {
             </div>
           </div>
 
-          {/* Real /api/demo form */}
           <div className="pt-8">
             <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
               <h3 className="text-[18px] font-semibold tracking-[-0.01em] text-ink">
@@ -502,7 +493,7 @@ export function LiveSandbox() {
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="pressable inline-flex h-11 items-center justify-center rounded-lg bg-cyan px-5 text-[14px] font-semibold text-[#041016] disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
+                  className="pressable inline-flex h-11 items-center justify-center rounded-lg bg-cyan px-5 text-[14px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60 cursor-pointer"
                 >
                   {submitting ? "Holding message…" : "Hold a test message"}
                 </button>
@@ -545,24 +536,33 @@ export function LiveSandbox() {
                     </div>
                     <div className="flex flex-wrap justify-between gap-2">
                       <span className="text-muted">Payment link</span>
-                      <span className="font-mono text-[12px] break-all text-ink">{demoResult.payUrl}</span>
+                      <a
+                        href={demoResult.payUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-mono text-[12px] break-all text-cyan hover:underline"
+                      >
+                        {demoResult.payUrl}
+                      </a>
                     </div>
                   </div>
-                  <div className="mt-5 flex flex-wrap gap-3">
+                  <div className="mt-4 flex flex-wrap gap-3">
                     <a
                       href={demoResult.payUrl}
-                      className="pressable inline-flex h-11 items-center gap-2 rounded-lg bg-cyan px-5 text-[14px] font-semibold text-[#041016]"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="pressable inline-flex h-10 items-center gap-2 rounded-lg bg-gold px-4 text-[13.5px] font-semibold text-[#141002]"
                     >
-                      <span>Open payment page</span>
+                      Open checkout
                       <ArrowRight className="h-4 w-4" />
                     </a>
                     <button
                       type="button"
                       onClick={handleCopyId}
-                      className="pressable hover-bright inline-flex h-11 items-center gap-2 rounded-lg border border-line bg-bg px-4 text-[13.5px] font-medium text-ink cursor-pointer"
+                      className="pressable hover-bright inline-flex h-10 items-center gap-2 rounded-lg border border-line bg-bg px-4 text-[13px] font-medium text-ink"
                     >
-                      {copied ? <Check className="h-4 w-4 text-ok" /> : <Copy className="h-4 w-4" />}
-                      <span>{copied ? "Copied message ID" : "Copy message ID"}</span>
+                      {copied ? <Check className="h-3.5 w-3.5 text-ok" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copied ? "Copied" : "Copy ID"}
                     </button>
                   </div>
                 </motion.div>
