@@ -15,6 +15,7 @@ import { renderSandboxHtml } from "./sandbox";
 
 export interface Env {
   QUARANTINE_DO: DurableObjectNamespace<QuarantineDO>;
+  ASSETS?: Fetcher;
   RELAY_SERVICE?: Fetcher;
   RELAY_URL?: string;
   RELAY_GATEWAY_TOKEN?: string;
@@ -2108,8 +2109,26 @@ export default {
       return new Response(null, { status: 204, headers: corsHeaders });
     }
 
-    if (request.method === "GET" && pathname === "/") {
+    if ((request.method === "GET" || request.method === "HEAD") && pathname === "/") {
+      if (env.ASSETS) {
+        const assetResp = await env.ASSETS.fetch(request);
+        const headers = new Headers(assetResp.headers);
+        headers.set("x-content-type-options", "nosniff");
+        return new Response(assetResp.body, {
+          status: assetResp.status,
+          statusText: assetResp.statusText,
+          headers,
+        });
+      }
       return handleGetSandbox(env);
+    }
+
+    if (
+      (request.method === "GET" || request.method === "HEAD") &&
+      env.ASSETS &&
+      (pathname.startsWith("/assets/") || pathname.startsWith("/originkit/"))
+    ) {
+      return await env.ASSETS.fetch(request);
     }
 
     if (request.method === "POST" && pathname === "/api/demo") {
