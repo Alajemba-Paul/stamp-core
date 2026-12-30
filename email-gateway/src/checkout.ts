@@ -137,33 +137,33 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
   <style>
     :root {
       color-scheme: dark;
-      --bg: #0b0d10;
-      --card: #12161c;
-      --surface: #0e1217;
-      --border: #232a35;
-      --border-subtle: #1b212b;
-      --text: #e8edf5;
-      --muted: #8b95a7;
-      --accent: #3b82f6;
-      --accent-hover: #2563eb;
-      --accent-soft: rgba(59, 130, 246, 0.14);
-      --accent-border: rgba(59, 130, 246, 0.4);
-      --ok-bg: #0d2b1f;
-      --ok-fg: #4ade80;
-      --ok-border: #1d5b3f;
-      --fail-bg: #2e1518;
+      --bg: #050507;
+      --card: #0f1218;
+      --surface: #0a0b0f;
+      --border: #1c222d;
+      --border-subtle: #141922;
+      --text: #eef2f7;
+      --muted: #8e98aa;
+      --accent: #22d3ee;
+      --accent-hover: #06b6d4;
+      --accent-soft: rgba(34, 211, 238, 0.12);
+      --accent-border: rgba(34, 211, 238, 0.42);
+      --ok-bg: rgba(52, 211, 153, 0.12);
+      --ok-fg: #34d399;
+      --ok-border: rgba(52, 211, 153, 0.38);
+      --fail-bg: rgba(248, 113, 113, 0.12);
       --fail-fg: #f87171;
-      --fail-border: #5c242b;
-      --warn-bg: #2b220d;
-      --warn-fg: #fbbf24;
-      --warn-border: rgba(251, 191, 36, 0.35);
+      --fail-border: rgba(248, 113, 113, 0.38);
+      --warn-bg: rgba(245, 197, 66, 0.12);
+      --warn-fg: #f5c542;
+      --warn-border: rgba(245, 197, 66, 0.42);
       --radius-lg: 16px;
       --radius-md: 12px;
       --radius-sm: 8px;
       --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-      --dur-fast: 150ms;
+      --dur-fast: 140ms;
       --dur-state: 220ms;
-      --font-sans: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
     * { box-sizing: border-box; }
@@ -258,6 +258,7 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
     .price {
       font-size: 24px;
       font-weight: 700;
+      color: var(--warn-fg);
       font-variant-numeric: tabular-nums;
     }
     .net {
@@ -300,7 +301,7 @@ export function renderCheckoutHtml(params: CheckoutPageParams): string {
       border-radius: var(--radius-sm);
       border: 0;
       background: var(--accent);
-      color: #fff;
+      color: #041016;
       font-family: var(--font-sans);
       font-size: 14.5px;
       font-weight: 600;

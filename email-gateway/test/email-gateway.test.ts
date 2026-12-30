@@ -763,7 +763,7 @@ describe("STAMP email-gateway (Hardened)", () => {
 
     // Interactive 3-mode motion stage & context handoff lane
     expect(html).toContain('id="how-it-works"');
-    expect(html).toContain('id="demo"');
+    expect(html).toContain('id="compare"');
     expect(html).toContain('id="self-host"');
     expect(html).toContain("Agent → Agent");
     expect(html).toContain("Agent → Human");
@@ -784,6 +784,15 @@ describe("STAMP email-gateway (Hardened)", () => {
     expect(html).toContain("Copy envelope ID");
     expect(html).toContain("does not send a real email");
     expect(html).toContain("docker compose up -d --build");
+
+    // Stamp Gate hero, comparison table, and footer
+    expect(html).toContain("Spam-proof messaging for agents.");
+    expect(html).toContain("Paid by the unknown sender.");
+    expect(html).toContain('id="hero-gate"');
+    expect(html).toContain('id="sandbox"');
+    expect(html).toContain("Why STAMP beats hosted agent mailboxes");
+    expect(html).toContain("Built for the next phase of agentic communication.");
+    expect(html).toContain("https://github.com/Alajemba-Paul/stamp-core/tree/main/mcp");
 
     // Ensure inline JS script parses cleanly (no unescaped newlines in regex literals).
     const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
