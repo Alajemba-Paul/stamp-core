@@ -32,8 +32,7 @@ function ThemeToggle() {
       type="button"
       onClick={toggle}
       aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
-      className="pressable hover-bright fixed right-4 top-4 z-50 inline-flex h-9 items-center gap-2 rounded-full border border-line bg-panel/90 px-3 text-[12.5px] font-medium text-ink backdrop-blur-sm"
-      data-ruido
+      className="pressable hover-bright focus-ring fixed right-4 top-4 z-50 inline-flex h-9 items-center gap-2 rounded-full border border-line bg-panel/90 px-3 text-[12.5px] font-medium text-ink backdrop-blur-sm"
     >
       <span className="font-mono text-[11px] tracking-wide">{dark ? "DARK" : "LIGHT"}</span>
     </button>

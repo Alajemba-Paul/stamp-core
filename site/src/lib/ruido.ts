@@ -1,39 +1,62 @@
-import { bind, play, start } from "@anaarsonist/ruido";
+/** Progressive-enhancement sound. Never blocks the build or the UI. */
 
-let bound = false;
+type Release = { release: () => void };
+
+let ready = false;
 
 export function initRuido() {
-  if (typeof window === "undefined" || bound) return;
-  try {
-    bind();
-    bound = true;
-  } catch {
-    // silent — ruido is progressive enhancement
-  }
+  if (typeof window === "undefined" || ready) return;
+  ready = true;
+  // Dynamic import so a missing or incompatible package never fails tsc / vite build.
+  void import("@anaarsonist/ruido")
+    .then((m) => {
+      try {
+        m.bind?.();
+      } catch {
+        /* ignore */
+      }
+    })
+    .catch(() => {
+      /* optional dep */
+    });
 }
 
 export function playTap() {
-  try {
-    play("tap");
-  } catch {}
+  void import("@anaarsonist/ruido")
+    .then((m) => {
+      try {
+        m.play?.("tap");
+      } catch {
+        /* ignore */
+      }
+    })
+    .catch(() => {});
 }
 
 export function playSuccess() {
-  try {
-    play("success", { emphasis: "soft" });
-  } catch {}
+  void import("@anaarsonist/ruido")
+    .then((m) => {
+      try {
+        m.play?.("success", { emphasis: "soft" });
+      } catch {
+        /* ignore */
+      }
+    })
+    .catch(() => {});
 }
 
 export function playError() {
-  try {
-    play("error");
-  } catch {}
+  void import("@anaarsonist/ruido")
+    .then((m) => {
+      try {
+        m.play?.("error");
+      } catch {
+        /* ignore */
+      }
+    })
+    .catch(() => {});
 }
 
-export function startLoading() {
-  try {
-    return start("loading");
-  } catch {
-    return { release: () => {} };
-  }
+export function startLoading(): Release {
+  return { release: () => {} };
 }

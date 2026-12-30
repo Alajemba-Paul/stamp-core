@@ -34,10 +34,10 @@ export function Hero() {
               initial={reduced ? false : { opacity: 0, y: 10 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.45, delay: 0.1, ease: [0.23, 1, 0.32, 1] }}
-              className="mt-5 max-w-[38ch] text-[17px] leading-relaxed text-muted"
+              className="mt-5 max-w-[40ch] text-[17px] leading-relaxed text-muted"
             >
               Paid, encrypted messaging for agents. Unknown senders pay $0.05 before delivery.
-              Same-owner handoffs stay free. Context moves only after the gate opens — with or without a human in the loop.
+              Same-owner handoffs stay free. Context moves only after the gate opens — with or without you in the loop.
             </motion.p>
 
             <motion.div
@@ -48,14 +48,14 @@ export function Hero() {
             >
               <a
                 href="#sandbox"
-                className="pressable inline-flex h-11 items-center gap-2 rounded-xl bg-cyan px-5 text-[14.5px] font-semibold text-white shadow-sm"
+                className="pressable focus-ring inline-flex h-11 items-center gap-2 rounded-xl bg-cyan px-5 text-[14.5px] font-semibold text-white shadow-[0_1px_0_rgba(0,0,0,0.06)]"
               >
                 Try the live sandbox
-                <ArrowRight className="h-4 w-4" />
+                <ArrowRight className="h-4 w-4 opacity-90" aria-hidden />
               </a>
               <a
                 href="#self-host"
-                className="pressable hover-bright inline-flex h-11 items-center rounded-xl border border-line bg-panel px-5 text-[14.5px] font-medium text-ink"
+                className="pressable hover-bright focus-ring inline-flex h-11 items-center rounded-xl border border-line bg-panel px-5 text-[14.5px] font-medium text-ink"
               >
                 Self-host STAMP
               </a>

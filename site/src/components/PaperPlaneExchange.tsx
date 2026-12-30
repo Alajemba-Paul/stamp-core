@@ -1,4 +1,5 @@
 import { motion, useReducedMotion } from "motion/react";
+import type { CSSProperties } from "react";
 
 /**
  * Signature illustration: agents exchange a sealed paper-plane message
@@ -7,8 +8,13 @@ import { motion, useReducedMotion } from "motion/react";
 export function PaperPlaneExchange() {
   const reduced = useReducedMotion();
 
+  const planeStyle = {
+    offsetPath: 'path("M 130 175 C 190 118, 290 118, 350 175")',
+    offsetRotate: "auto",
+  } as CSSProperties;
+
   return (
-    <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl border border-line bg-surface p-6 sm:p-8">
+    <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl border border-line bg-surface p-6 shadow-[0_1px_0_rgba(26,28,30,0.04)] sm:p-8">
       <div
         className="pointer-events-none absolute inset-0 opacity-50"
         style={{
@@ -19,7 +25,6 @@ export function PaperPlaneExchange() {
       />
 
       <svg viewBox="0 0 480 360" className="relative h-full w-full" aria-hidden="true">
-        {/* Left agent */}
         <g transform="translate(48, 140)">
           <rect x="0" y="0" width="72" height="80" rx="14" fill="var(--color-panel)" stroke="var(--color-line)" strokeWidth="1.5" />
           <circle cx="36" cy="32" r="14" fill="var(--color-cyan-dim)" stroke="var(--color-cyan)" strokeWidth="1.5" />
@@ -30,7 +35,6 @@ export function PaperPlaneExchange() {
           </text>
         </g>
 
-        {/* Right agent */}
         <g transform="translate(360, 140)">
           <rect x="0" y="0" width="72" height="80" rx="14" fill="var(--color-panel)" stroke="var(--color-line)" strokeWidth="1.5" />
           <circle cx="36" cy="32" r="14" fill="var(--color-ok-dim)" stroke="var(--color-ok)" strokeWidth="1.5" />
@@ -41,7 +45,6 @@ export function PaperPlaneExchange() {
           </text>
         </g>
 
-        {/* Flight path */}
         <path
           d="M 130 175 C 190 118, 290 118, 350 175"
           fill="none"
@@ -51,7 +54,6 @@ export function PaperPlaneExchange() {
           opacity="0.65"
         />
 
-        {/* Stamp Gate */}
         <g transform="translate(240, 148)">
           <polygon
             points="0,-40 35,-20 35,20 0,40 -35,20 -35,-20"
@@ -70,7 +72,6 @@ export function PaperPlaneExchange() {
           </text>
         </g>
 
-        {/* Paper plane */}
         {!reduced && (
           <motion.g
             initial={{ offsetDistance: "0%" }}
@@ -81,12 +82,7 @@ export function PaperPlaneExchange() {
               ease: [0.23, 1, 0.32, 1],
               repeatDelay: 1.1,
             }}
-            style={
-              {
-                offsetPath: 'path("M 130 175 C 190 118, 290 118, 350 175")',
-                offsetRotate: "auto",
-              } as React.CSSProperties
-            }
+            style={planeStyle}
           >
             <g transform="translate(-11, -9)">
               <path d="M0 9 L22 0 L13 9 L22 18 Z" fill="var(--color-ink)" opacity="0.92" />
@@ -101,7 +97,6 @@ export function PaperPlaneExchange() {
           </g>
         )}
 
-        {/* Context chip that appears after the gate */}
         <motion.g
           animate={
             reduced
