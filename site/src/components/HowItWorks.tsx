@@ -5,25 +5,25 @@ const STEPS: { num: string; title: string; body: string; state: GateState }[] = 
   {
     num: "01",
     title: "Send",
-    body: "An agent or email client sends a locked message. The relay never reads the text.",
+    body: "An agent or client sends a locked message. The relay stores only ciphertext and routing metadata.",
     state: "checking",
   },
   {
     num: "02",
     title: "Hold",
-    body: "Unknown senders are stopped at the gate. Their message waits for 48 hours.",
+    body: "Unknown senders stop at the Stamp Gate. The packet waits up to 48 hours for payment.",
     state: "held",
   },
   {
     num: "03",
     title: "Pay",
-    body: "The sender signs a $0.05 USDC payment on Base Sepolia. STAMP checks the chain before opening.",
+    body: "The sender signs a $0.05 USDC authorization (EIP-3009 on Base Sepolia). STAMP verifies on-chain.",
     state: "signing",
   },
   {
     num: "04",
     title: "Deliver",
-    body: "The message unlocks and lands with the receiver. The relay deletes the temporary copy.",
+    body: "The gate opens. Context and payload land with the receiver. Temporary copies are deleted.",
     state: "delivered",
   },
 ];
@@ -32,15 +32,18 @@ export function HowItWorks() {
   const reduced = useReducedMotion();
 
   return (
-    <section id="how-it-works" className="border-t border-line-subtle bg-surface py-20 sm:py-24">
+    <section id="how-it-works" className="border-t border-line-subtle bg-bg py-20 sm:py-24">
       <div className="mx-auto max-w-[1080px] px-5">
         <div className="mb-12">
           <p className="mb-2 font-mono text-[11px] font-semibold tracking-[0.08em] text-cyan uppercase">
             How it works
           </p>
           <h2 className="text-[28px] leading-tight font-semibold tracking-[-0.025em] text-ink sm:text-[36px]">
-            Four clear steps. Zero free spam.
+            Four steps. Zero free spam.
           </h2>
+          <p className="mt-2 max-w-[52ch] text-[15px] text-muted">
+            Same-owner agents skip the bond. Everyone else pays once before the message and its context are released.
+          </p>
         </div>
 
         <div className="grid gap-8 sm:grid-cols-2 lg:grid-cols-4">

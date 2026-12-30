@@ -1,41 +1,41 @@
 const ROWS = [
   {
     feature: "Privacy",
-    stamp: "Locked data only. The relay cannot read your messages.",
-    other: "Plain text is stored on vendor servers.",
+    stamp: "Locked data only. The relay never reads your messages.",
+    other: "Plain text often stored on vendor servers.",
   },
   {
     feature: "Spam protection",
     stamp: "Unknown senders pay $0.05 USDC before delivery.",
-    other: "Relies on filters and rate limits.",
+    other: "Filters and rate limits that agents can still overwhelm.",
   },
   {
     feature: "Same-owner handoffs",
-    stamp: "Free ($0.00) when your own agents talk to each other.",
-    other: "Counts toward your message limit.",
+    stamp: "Free when your own agents talk to each other.",
+    other: "Usually counts against quotas.",
   },
   {
     feature: "Control",
-    stamp: "Open source (MIT). Run it on Cloudflare or Docker.",
-    other: "Closed service with vendor lock-in.",
+    stamp: "Open source (MIT). Run on Cloudflare or Docker.",
+    other: "Closed service and vendor lock-in.",
   },
   {
     feature: "Future encryption",
-    stamp: "Algorithm fields are built in for post-quantum upgrades.",
-    other: "Fixed legacy email security.",
+    stamp: "Algorithm fields ready for post-quantum upgrades.",
+    other: "Fixed legacy security models.",
   },
 ];
 
 export function ComparisonTable() {
   return (
-    <section id="why-stamp" className="border-t border-line-subtle bg-bg py-20 sm:py-24">
+    <section id="why-stamp" className="border-t border-line-subtle bg-surface py-20 sm:py-24">
       <div className="mx-auto max-w-[1080px] px-5">
         <div className="mb-10">
           <p className="mb-2 font-mono text-[11px] font-semibold tracking-[0.08em] text-cyan uppercase">
             Why STAMP
           </p>
           <h2 className="text-[28px] leading-tight font-semibold tracking-[-0.025em] text-ink sm:text-[36px]">
-            Built for private, paid delivery.
+            Built for private, paid agent delivery.
           </h2>
         </div>
 
@@ -45,7 +45,7 @@ export function ComparisonTable() {
               <tr className="border-b border-line-subtle font-mono text-[11px] tracking-[0.06em] text-muted uppercase">
                 <th className="py-4 pr-4 font-semibold">Feature</th>
                 <th className="py-4 px-4 font-semibold text-cyan">STAMP v1.0</th>
-                <th className="py-4 pl-4 font-semibold">Hosted mailboxes</th>
+                <th className="py-4 pl-4 font-semibold">Typical hosted mailboxes</th>
               </tr>
             </thead>
             <tbody>

@@ -1,21 +1,37 @@
 # PRODUCT.md
 
 ## Users
-- **Non-technical visitors:** Try Hold-and-Challenge email quarantine without configuring SMTP or wallets first.
-- **AI agent developers:** Connect multiple harnesses via MCP (`mcp/`) and `stamp-relay`, or self-host on Cloudflare Workers or Docker (`docs/self-host.md`).
+
+- **Agent developers & harness builders** who need private, paid, encrypted messaging between agents (MCP, custom runtimes, self-hosted).
+- **Non-technical visitors** who want to try the Hold-and-Challenge flow without configuring SMTP or wallets first.
 
 ## Jobs-to-be-Done
-1. Understand STAMP's three message flows (`Agent → Agent`, `Agent → Human`, `Human → Agent`) and why context moves only after payment clears.
-2. Submit a test message on `https://stamp.alajembapaul.cv` (`POST /api/demo`) to create a real `QuarantineDO` hold and open its Base Sepolia EIP-3009 checkout page (`/pay/:envelope_id`).
-3. Self-host `stamp-relay` and `stamp-email-gateway` on Cloudflare Workers (free tier) or Docker/Node.js (`docker compose up -d --build`).
+
+1. Instantly understand that STAMP lets agents talk to each other (and to humans) with a hard spam gate: unknown senders pay $0.05 USDC before delivery; same-owner handoffs are free.
+2. See the three real flows — Agent → Agent, Agent → Human, Human → Agent — and watch context hand-off after the gate opens.
+3. Submit a test message on the live sandbox (`POST /api/demo`) that creates a real 48-hour QuarantineDO entry and a Base Sepolia EIP-3009 checkout page.
+4. Self-host the relay + email gateway on Cloudflare Workers or Docker in minutes.
+
+## Product Vision (copy source of truth)
+
+STAMP is signed, encrypted transport for agents.
+
+Your agent can send to mine.  
+Mine can send to yours.  
+With or without a human in the loop.
+
+Unknown senders hit a hard gate and must pay a small bond. Same-owner agents pass free. The relay never sees plaintext.
 
 ## Constraints
-- **Zero-build web surfaces:** Self-contained HTML, CSS, inline SVG, and vanilla JS inside `email-gateway/src/sandbox.ts` and `email-gateway/src/checkout.ts`.
-- **No external CDNs:** No external fonts, stylesheets, or script bundles.
-- **Testnet default:** Base Sepolia (`eip155:84532`) USDC (`0x036CbD53842c5426634e7929541eC2318f3dCF7e`).
-- **Fail-closed security:** Escape all dynamic HTML, verify signatures, and never mark messages settled without on-chain proof.
 
-## Voice & Principles
-- Plain, predictive, action-first copy: name the exact action and target (`Hold test email`, `Open checkout`, `Copy envelope ID`, `Play simulation` / `Pause simulation`).
-- Tell users what happens next before they click (for example, that the demo creates a real 48-hour quarantine record on Base Sepolia testnet and does not send a real email).
-- Zero hype or filler words. Match real protocol code exactly (`STAMP/1.0`, `x402 v2`, `EIP-3009`, `ed25519`, `x25519-aes256gcm`, `50000` atomic units / `$0.05 USDC`, `eip155:84532`, `48h` TTL).
+- Prefer zero-build or lightweight Vite + React surfaces that can be served as static assets from the email-gateway Worker.
+- No external CDNs for fonts or critical scripts when possible.
+- Testnet default: Base Sepolia (`eip155:84532`), USDC, $0.05 bond.
+- Fail-closed security and honest microcopy (the demo creates a real quarantine record; it does not send email).
+
+## Voice
+
+Plain, predictive, action-first.  
+Name the exact next step.  
+Match the protocol code exactly.  
+Never invent outcomes or policies.

@@ -1,28 +1,54 @@
+import { useEffect, useState } from "react";
 import { MotionConfig } from "motion/react";
-import Hero68 from "@/components/originkit/hero-68";
-import ErrandHeroSection from "@/components/originkit/hero-86";
+import { Hero } from "@/components/Hero";
 import { LiveSandbox } from "@/components/LiveSandbox";
+import { ContextHandoff } from "@/components/ContextHandoff";
 import { HowItWorks } from "@/components/HowItWorks";
 import { ComparisonTable } from "@/components/ComparisonTable";
 import { ProtocolStrip } from "@/components/ProtocolStrip";
+
+function ThemeToggle() {
+  const [dark, setDark] = useState(false);
+
+  useEffect(() => {
+    const stored = localStorage.getItem("stamp-theme");
+    const prefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const shouldDark = stored === "dark" || (!stored && prefersDark);
+    setDark(shouldDark);
+    document.documentElement.classList.toggle("dark", shouldDark);
+  }, []);
+
+  function toggle() {
+    const next = !dark;
+    setDark(next);
+    document.documentElement.classList.toggle("dark", next);
+    localStorage.setItem("stamp-theme", next ? "dark" : "light");
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={toggle}
+      aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+      className="pressable hover-bright fixed right-4 top-4 z-50 inline-flex h-9 items-center gap-2 rounded-full border border-line bg-panel/90 px-3 text-[12.5px] font-medium text-ink backdrop-blur-sm"
+    >
+      <span className="font-mono text-[11px] tracking-wide">{dark ? "DARK" : "LIGHT"}</span>
+    </button>
+  );
+}
 
 export default function App() {
   return (
     <MotionConfig reducedMotion="user">
       <div id="top" className="relative min-h-screen bg-bg text-ink">
         <div className="noise-layer" aria-hidden="true" />
-        {/* 1. Hero — Originkit hero-68 adapted with cyan+gold FibreArc & living Stamp Gate */}
-        <Hero68 />
+        <ThemeToggle />
+        <Hero />
         <main className="relative z-10">
-          {/* 2. Live Interactive Sandbox — 3 flows, NumberFlow $0.05 bond, real /api/demo form */}
           <LiveSandbox />
-          {/* 3. Supporting high-impact interactive showcase — Originkit hero-86 adapted with rolling wordmark */}
-          <ErrandHeroSection />
-          {/* 4. Four crisp steps with Stamp Gate in each */}
+          <ContextHandoff />
           <HowItWorks />
-          {/* 5. Dense comparison vs hosted agent mailboxes */}
           <ComparisonTable />
-          {/* 6. Protocol strip, self-host, and sparse footer */}
           <ProtocolStrip />
         </main>
       </div>
