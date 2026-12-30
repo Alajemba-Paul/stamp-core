@@ -7,7 +7,7 @@ The native relay stores only ciphertext and routing metadata.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-## Key Terms
+## Key Terms 
 
 - **EIP-3009:** An Ethereum standard for gasless signed token transfers.
 - **x402:** An HTTP 402 payment protocol that attaches payment proof to API requests.
